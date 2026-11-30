@@ -19,7 +19,8 @@ function [objects, cls] = Classify(LidarFiltered, state, cls)
 %                 useful for plotting/debugging:
 %                   cls.points        3 x n mapped points [N; E; D]
 %                   cls.clusterLabels DBSCAN label per point (-1 = noise)
-%                   cls.clusterHulls  one closed [E N] hull per cluster
+%                   cls.clusterHulls  one closed [E N] hull per cluster (raw)
+%                   cls.clusterHullsInflated  same, pushed out by hullInflation (for obstacle avoidance only)
 %                   cls.clusterAreas / clusterHeights / clusterCenters
 %                   cls.detections    this frame's labeled clusters
 %                   cls.tracks        ALL tracks (confirmed + unconfirmed)
@@ -73,6 +74,10 @@ s.dbscanMinPts = 10;                 % points needed to form a cluster
 
 % Detection
 s.minDetectDist = 1.0;               % m, clusters closer than this are our own boat
+
+% Obstacle inflation (obstacle avoidance only; class limits use the raw hull)
+s.hullInflation   = 1.0;             % m, how far each hull is pushed outward (0 = off)
+s.inflationPoints = 16;              % points per rounded corner (more = smoother, slower)
 
 % Tracker timers
 s.matchDistance = 1.0;               % m, detection this close to a track = same object
@@ -195,6 +200,7 @@ s = cls.settings;
 % Start empty so the outputs always exist
 cls.clusterLabels  = [];
 cls.clusterHulls   = {};
+cls.clusterHullsInflated = {};
 cls.clusterCenters = zeros(2, 0);
 cls.clusterAreas   = zeros(1, 0);
 cls.clusterHeights = zeros(1, 0);
@@ -221,6 +227,7 @@ else
 end
 
 cls.clusterHulls   = cell(nClusters, 1);     % closed [E N] hulls
+cls.clusterHullsInflated = cell(nClusters, 1);   % closed [E N], pushed out by hullInflation
 cls.clusterCenters = nan(2, nClusters);      % [E; N]
 cls.clusterAreas   = zeros(1, nClusters);    % 0 = no valid hull
 cls.clusterHeights = zeros(1, nClusters);    % tallest point above water
@@ -234,21 +241,27 @@ for k = 1:nClusters
     % Top-down [E N], without exact duplicates
     pts2D = unique([clusterPts(2, :)' clusterPts(1, :)'], 'rows', 'stable');
 
-    % Need at least 3 points that aren't all on one line
-    if size(pts2D, 1) < 3 || isCollinear(pts2D)
-        cls.clusterHulls{k} = pts2D;
-        continue
+    % Raw hull: needs at least 3 points that aren't all on one line.
+    % If there is no valid hull, the raw points are kept as the outline.
+    hull  = pts2D;
+    valid = false;
+    if size(pts2D, 1) >= 3 && ~isCollinear(pts2D)
+        try
+            hull  = pts2D(convhull(pts2D(:, 1), pts2D(:, 2)), :);   % closed
+            valid = true;
+        catch
+            % qhull says it is flat: no valid hull
+        end
     end
-
-    % Closed hull (last point repeats the first)
-    try
-        hullIdx = convhull(pts2D(:, 1), pts2D(:, 2));
-    catch
-        cls.clusterHulls{k} = pts2D;     % qhull says it is flat: no valid hull
-        continue
-    end
-    hull = pts2D(hullIdx, :);
     cls.clusterHulls{k} = hull;
+
+    % Inflated outline for obstacle avoidance. Made for EVERY cluster, so a
+    % flat/edge-on object (e.g. a dock face seen as a line) is still an obstacle.
+    cls.clusterHullsInflated{k} = inflateOutline(hull, s);
+
+    if ~valid
+        continue                          % no area/center: won't be classified
+    end
 
     % Area and center from the hull polygon (shoelace formula, counter-clockwise)
     x = hull(:, 1) - hull(1, 1);          % shift to the first vertex for precision
@@ -276,6 +289,29 @@ dt = C(1, 1) * C(2, 2) - C(1, 2) ^ 2;
 tf = dt <= 1e-12 * tr ^ 2;
 end
 
+function inflated = inflateOutline(pts, s)
+% Push an outline outward by s.hullInflation (rounded corners), as a closed
+% [E N] polygon. pts can be a closed hull or any set of points (even a line).
+% Each point is swapped for a ring of s.inflationPoints points and the convex
+% hull of all rings is taken (= hull grown by a disk, like polybuffer on a
+% convex shape, but no polyshape needed). The ring radius is grown by
+% 1/cos(pi/n) so the straight edges between ring points never cut inside the
+% inflation distance: the result is always at least hullInflation out.
+% hullInflation <= 0 returns pts unchanged.
+r = s.hullInflation;
+if r <= 0 || isempty(pts)
+    inflated = pts;
+    return
+end
+
+n     = s.inflationPoints;
+theta = (0:n-1)' * (2 * pi / n);
+ring  = (r / cos(pi / n)) * [cos(theta) sin(theta)];    % n x 2 offsets
+
+% Every point + every ring offset -> (m*n) x 2
+P = reshape(permute(pts, [1 3 2]) + permute(ring, [3 1 2]), [], 2);
+inflated = P(convhull(P(:, 1), P(:, 2)), :);             % closed
+end
 
 %% ========================================================================
 %  STEP 3: label every valid cluster using the class table

@@ -68,13 +68,16 @@ if isempty(data)
     %   Tasks (search, gates, dock, ...) write [N E yaw] here (yaw in rad, NED;
     %   NaN = no final yaw, end facing the direction of travel); [] = no goal,
     %   hold still. waypointControl drives to whatever is in data.goal.
-    data.goal = [];
-    % data.goal = [30 0 pi]; % uncomment to test navigation on its own (end facing East)
+    % data.goal = [];
+    data.goal = [57 0 pi]; % uncomment to test navigation on its own (end facing East)
+    data.useAvoidance = true;   % tasks may set false (e.g. docking), then back to true when done
+
+    % Task init
     data.search = [];
 
     % ---- Navigation (waypointControl) ----
-    %   Read-only for tasks: data.nav.status ("idle"/"turn"/"drive"/"arrived"),
-    %   data.nav.arrived, data.nav.distErr, data.nav.waypoint
+    %   Read-only for tasks: data.nav.status ("idle"/"turn"/"drive"/"avoid"/"align"/"arrived"),
+    %   data.nav.arrived, data.nav.distErr, data.nav.waypoint, data.nav.goalYaw, data.nav.followPath
     data.nav.status      = "idle";
     data.nav.arrived     = false;
     data.nav.waypoint    = [];      % [N E] goal currently being driven to
@@ -94,6 +97,9 @@ if isempty(data)
     data.nav.holdRadius  = 1.5;     % m, after arriving, re-approach if pushed farther than this
     data.nav.goalTol     = 0.5;     % m, goal moves less than this = same goal (no reset)
     data.nav.realignYaw  = deg2rad(5); % rad, after arriving, re-align if yaw drifts past this
+    data.nav.followPath  = zeros(0, 2);      % detour points still to visit [E N]
+    data.nav.followHull  = zeros(0, 2);      % inflated hull being avoided [E N]
+    data.nav.detour      = detourSettings(); % detour tuning (see detourSettings)
 
     % ---- Plot settings ----
     data.maxClusters = 30;      % hull / centroid slots preallocated per frame
@@ -247,7 +253,8 @@ else
         hulls = [hulls; {objects.hull}'];
     end
     % [data.goal, data.search] = search(state, hulls, data.search);   % temporary: until the task manager exists
-    [commands, data.nav] = waypointControl(state, data.nav, data.goal);
+    [commands, data.nav] = waypointControl(state, data.nav, data.goal, ...
+        data.cls.clusterHullsInflated, LidarFiltered, data.useAvoidance);
     commands.projectiles = [false false];
 end
 
@@ -387,24 +394,30 @@ end
 end
 
 %%  Navigation: drive to a [N E] goal, optionally finish at a yaw. Handles ALL boat navigation.
-function [commands, nav] = waypointControl(state, nav, goal)
-%[commands, nav] = waypointControl(state, nav, goal)
-%   goal - [N E yaw] (m, m, rad NED: 0 = North, positive = clockwise),
-%          [N E] or [N E NaN] for "no final yaw" (ends facing the direction
-%          it traveled), or [] for "no goal" (thrusters off).
+function [commands, nav] = waypointControl(state, nav, goal, hulls, LidarFiltered, useAvoidance)
+%[commands, nav] = waypointControl(state, nav, goal, hulls, LidarFiltered, useAvoidance)
+%   goal          - [N E yaw] (m, m, rad NED: 0 = North, positive = clockwise),
+%                   [N E] or [N E NaN] for "no final yaw" (ends facing the
+%                   direction it traveled), or [] for "no goal" (thrusters off).
+%   hulls         - cell array of closed, INFLATED [E N] hulls to go around
+%                   (data.cls.clusterHullsInflated)
+%   LidarFiltered - 3 x n current-frame lidar points [N; E; D] (zone check)
+%   useAvoidance  - true: detour around hulls (planDetour); false: drive straight
 %   nav  - navigation memory/settings (data.nav). Tasks may read:
 %            nav.status   "idle"    no goal
 %                         "turn"    turning in place toward the goal
 %                         "drive"   driving to the goal (heading held)
+%                         "avoid"   following detour points around a hull
 %                         "align"   at the goal, turning to the final yaw
 %                         "arrived" at the goal (and yaw, if given); thrusters off
-%            nav.arrived  true while status is "arrived"
-%            nav.distErr  m to the current waypoint (inf when idle)
+%            nav.arrived    true while status is "arrived"
+%            nav.distErr    m to the current waypoint (inf when idle)
+%            nav.followPath detour points still to visit [E N] (empty = none)
 %
 %   The goal can be changed on any call. A position move bigger than
-%   nav.goalTol is a new goal (fresh D terms, turn first if not already
-%   driving); smaller moves just update the target. A yaw change on its own
-%   is picked up by "arrived" (re-aligns past nav.realignYaw).
+%   nav.goalTol is a new goal (fresh D terms, detour cleared, turn first if
+%   not already driving); smaller moves just update the target. A yaw change
+%   on its own is picked up by "arrived" (re-aligns past nav.realignYaw).
 
 commands.actuators = [0 0];   % safe default for every path
 
@@ -417,6 +430,7 @@ if isempty(goal)
     nav.distErr     = inf;
     nav.lastYawErr  = [];
     nav.lastDistErr = [];
+    nav = clearDetour(nav);
     return
 end
 
@@ -433,6 +447,7 @@ if isempty(nav.waypoint) || norm(goalNE - nav.waypoint) > nav.goalTol
     nav.waypoint    = goalNE;
     nav.lastYawErr  = [];
     nav.lastDistErr = [];
+    nav = clearDetour(nav);          % an old detour was planned for the old goal
     if nav.status ~= "drive"
         nav.status = "turn";
     end
@@ -451,6 +466,24 @@ if hasYaw
 end
 nav.distErr = distErr;
 if isempty(nav.lastDistErr), nav.lastDistErr = distErr; end
+
+% ---- Obstacle avoidance: plan / update the detour while traveling ----
+if useAvoidance
+    if any(nav.status == ["turn" "drive" "avoid"])
+        goalEN = [nav.waypoint(2) nav.waypoint(1)];
+        nav = planDetour(nav, state, goalEN, hulls, LidarFiltered);
+        if ~isempty(nav.followPath) && nav.status ~= "avoid"
+            nav.status     = "avoid";
+            nav.lastYawErr = [];            % steering on a detour point now
+        end
+    end
+else
+    nav = clearDetour(nav);                 % avoidance off: drop any detour
+    if nav.status == "avoid"
+        nav.status     = "turn";
+        nav.lastYawErr = [];
+    end
+end
 
 % ---- State machine ----
 %   Any switch to a state that steers on a DIFFERENT error clears lastYawErr
@@ -485,6 +518,26 @@ switch nav.status
             % Overshot, got pushed, or goal jumped sideways: stop and turn
             nav.status = "turn";
             commands.actuators = [-hc hc];
+        end
+
+    case "avoid"     % follow detour points: keep moving while turning
+        d = nav.detour;
+        if distErr < nav.CEP99
+            nav = atGoal(nav, hasYaw);       % reached the real goal on the way
+        elseif isempty(nav.followPath)
+            nav.status     = "turn";         % detour done: turn to goal, then drive
+            nav.lastYawErr = [];
+        else
+            target    = nav.followPath(1, :);                 % [E N]
+            detourErr = wrapToPi(state.rot(3) - ...
+                atan2(target(1) - state.Pos(2), target(2) - state.Pos(1)));
+
+            [hc, nav] = headingPD(nav, detourErr, d.yawKP, d.yawKD);
+            throttle  = d.followThrottle * max(0, cos(detourErr));
+
+            port      = max(min(-hc + throttle, 1), -1);
+            starboard = max(min( hc + throttle, 1), -1);
+            commands.actuators = [port starboard];
         end
 
     case "align"     % at the goal: turn in place to the final yaw
@@ -529,18 +582,170 @@ else
     nav.status = "arrived";
 end
 nav.lastYawErr = [];   % align steers on a different error than turn/drive
+nav = clearDetour(nav);
 end
 
 
-function [hc, nav] = headingPD(nav, yawErr)
+function [hc, nav] = headingPD(nav, yawErr, kp, kd)
 % Heading PD on yawErr (rad). Output clamped to [-1 1]; positive = turn CCW,
-% applied as actuators [-hc hc].
+% applied as actuators [-hc hc]. kp/kd are optional overrides: missing or
+% empty = use nav.yawKP / nav.yawKD.
+if nargin < 3 || isempty(kp), kp = nav.yawKP; end
+if nargin < 4 || isempty(kd), kd = nav.yawKD; end
 if isempty(nav.lastYawErr)
     nav.lastYawErr = yawErr;
 end
-hc = nav.yawKP * yawErr + nav.yawKD * (yawErr - nav.lastYawErr) / nav.dt;
+hc = kp * yawErr + kd * (yawErr - nav.lastYawErr) / nav.dt;
 hc = max(min(hc, 1), -1);
 nav.lastYawErr = yawErr;
+end
+
+%%  Obstacle avoidance: detour points around an inflated hull
+function d = detourSettings()
+% Every detour tuning number lives here (read once into data.nav.detour).
+
+% Obstacle zone around the boat, boat frame (x forward, y right, m from center).
+% A current-frame lidar point inside it is "too close".
+d.zoneFront     = 3.0;    % m ahead of boat center
+d.zoneBack      = 1.5;    % m behind boat center
+d.zoneHalfWidth = 1.0;    % m to each side
+
+% Following the detour
+d.followReach    = 0.7;   % m, a detour point counts as reached within this
+d.followThrottle = 0.2;   % max throttle while going around a hull
+
+% Local heading gains for "avoid" ([] = use data.nav.yawKP / yawKD).
+%   Old tuned controller: turn = kp_h * err / pi with kp_h = 7, no D term.
+%   Same thing here: d.yawKP = 7 / pi; d.yawKD = 0;
+d.yawKP = [];
+d.yawKD = [];
+
+end
+
+
+function nav = planDetour(nav, state, goalEN, hulls, LidarFiltered)
+% Keeps nav.followPath (detour points [E N]) up to date:
+%   1. drops detour points already reached
+%   2. if not already detouring and a current lidar point is inside the zone,
+%      finds the inflated hull holding that point. If the straight line to the
+%      goal crosses that hull, plans up to 2 corners of it:
+%        SIDE - the corner farthest right or left of the boat->goal line,
+%               whichever is the smaller move
+%        BACK - only if the goal isn't visible from SIDE: walk the corners
+%               toward the goal until it is
+%   A hull that contains the goal is never detoured around (the task's
+%   arrival distance handles a goal on/near an object).
+d      = nav.detour;
+boatEN = [state.Pos(2) state.Pos(1)];
+
+% ---- 1. Drop detour points we've already reached ----
+while ~isempty(nav.followPath) && norm(nav.followPath(1, :) - boatEN) < d.followReach
+    nav.followPath(1, :) = [];
+end
+if isempty(nav.followPath)
+    nav.followHull = zeros(0, 2);
+else
+    return                                  % still detouring: no replanning
+end
+
+% ---- 2. Anything in the zone? (current scan, world -> boat frame) ----
+if isempty(LidarFiltered) || norm(goalEN - boatEN) < eps
+    return
+end
+yaw   = state.rot(3);
+fwd   = [sin(yaw)  cos(yaw)];              % boat forward in [E N]
+right = [cos(yaw) -sin(yaw)];              % boat right   in [E N]
+rel   = [LidarFiltered(2, :)' - boatEN(1), LidarFiltered(1, :)' - boatEN(2)];   % [E N]
+x = rel * fwd';
+y = rel * right';
+inZone = x < d.zoneFront & x > -d.zoneBack & abs(y) < d.zoneHalfWidth;
+if ~any(inZone)
+    return
+end
+
+% Closest in-zone point, in world [E N]
+zoneIdx = find(inZone);
+[~, i]  = min(x(zoneIdx) .^ 2 + y(zoneIdx) .^ 2);
+hitEN   = boatEN + rel(zoneIdx(i), :);
+
+% ---- Which inflated hull is that point inside? ----
+hull = [];
+for k = 1:numel(hulls)
+    candidate = hulls{k};
+    if size(candidate, 1) >= 4 && ...
+            inpolygon(hitEN(1), hitEN(2), candidate(:, 1), candidate(:, 2))
+        if inpolygon(goalEN(1), goalEN(2), candidate(:, 1), candidate(:, 2))
+            continue                        % goal is inside: don't go around it
+        end
+        hull = candidate;
+        break
+    end
+end
+
+% ---- Only go around it if it blocks the straight line to the goal ----
+if isempty(hull) || ~segmentHitsHull(boatEN, goalEN, hull)
+    return
+end
+
+corners  = hull(1:end-1, :);               % hull is closed (last = first), drop the repeat
+nCorners = size(corners, 1);
+
+% Position of each corner relative to the boat->goal line
+goalDir   = (goalEN - boatEN) / norm(goalEN - boatEN);
+goalRight = [goalDir(2) -goalDir(1)];
+sideways  = (corners - boatEN) * goalRight';   % + = right of the line
+along     = (corners - boatEN) * goalDir';     % + = ahead, toward the goal
+
+% SIDE point: farthest right or left, whichever is the smaller move
+[rightV, rightIdx] = max(sideways);
+[leftV,  leftIdx]  = min(sideways);
+if abs(rightV) <= abs(leftV)
+    sideIdx = rightIdx;
+else
+    sideIdx = leftIdx;
+end
+nav.followPath = corners(sideIdx, :);
+
+% BACK point: only if the goal isn't visible from the side point.
+% Walk the corners toward the back until the goal is visible.
+if segmentHitsHull(corners(sideIdx, :), goalEN, hull)
+    nextUp   = mod(sideIdx, nCorners) + 1;       % next corner one way
+    nextDown = mod(sideIdx - 2, nCorners) + 1;   % next corner the other way
+    if along(nextUp) >= along(nextDown)
+        direction = +1;
+    else
+        direction = -1;
+    end
+
+    idx = sideIdx;
+    for step = 1:nCorners
+        idx = mod(idx - 1 + direction, nCorners) + 1;   % next corner, wrapping
+        if ~segmentHitsHull(corners(idx, :), goalEN, hull)
+            break                                       % goal visible from here
+        end
+    end
+    nav.followPath(2, :) = corners(idx, :);
+end
+
+nav.followHull = hull;
+
+end
+
+
+function nav = clearDetour(nav)
+nav.followPath = zeros(0, 2);
+nav.followHull = zeros(0, 2);
+end
+
+
+function hits = segmentHitsHull(p1, p2, hull)
+% True if the straight segment p1 -> p2 passes through the INSIDE of the hull.
+% Just touching the hull's edge doesn't count. Checks every 0.1 m along it.
+nSamples = max(2, ceil(norm(p2 - p1) / 0.1));
+samples  = p1 + linspace(0, 1, nSamples)' .* (p2 - p1);
+
+[inside, onEdge] = inpolygon(samples(:, 1), samples(:, 2), hull(:, 1), hull(:, 2));
+hits = any(inside & ~onEdge);
 end
 
 %%  Plot updates - set properties on handles made in the init block

@@ -115,8 +115,8 @@ s.spacing    = [20 20];          % m, [North East] target spacing between waypoi
                                  %    (rounded so the ranges' ends are always waypoints)
 
 % Map / seen grid
-s.mapNorth   = [0 60];           % m, map limits (North)
-s.mapEast    = [-30 30];         % m, map limits (East)
+s.mapNorth   = [10 50];           % m, map limits (North)
+s.mapEast    = [-20 20];         % m, map limits (East)
 s.cellSize   = 1.0;              % m, seen-grid resolution
 s.seenRadius = 12;               % m, cells closer than this to the boat are "seen".
                                  %    Set to the range where your smallest object
