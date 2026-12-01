@@ -37,9 +37,10 @@ function [commands,scanthecode,data]=Autonomy(state,LidarScan,cameraImage,data)
 %   2. LiDAR filtering - raw scan -> LidarFiltered (3 x n NED points), shared by
 %                        classification and (later) obstacle avoidance
 %   3. Classification  - Classify.m turns LidarFiltered into objects
-%   4. Plotting        - updatePlots() only sets properties on existing handles
-%   5. Control         - RC (joystick) or waypoint following, chosen by data.useRC.
+%   4. Control         - RC (joystick) or waypoint following, chosen by data.useRC.
 %                        waypointControl drives to data.goal, which tasks set.
+%   5. Plotting        - updatePlots() only sets properties on existing handles
+%                        (all figures, including detour and search plots)
 
 %Default scanthecode report
 scanthecode='';
@@ -72,8 +73,11 @@ if isempty(data)
     data.goal = [57 0 pi]; % uncomment to test navigation on its own (end facing East)
     data.useAvoidance = true;   % tasks may set false (e.g. docking), then back to true when done
 
-    % Task init
+    % ---- Task init ----
+    % Search memory: run once so the grid exists for the search plot
+    % (same idea as running Classify once on an empty point set below)
     data.search = [];
+    [~, data.search] = search(state, {}, data.search);
 
     % ---- Navigation (waypointControl) ----
     %   Read-only for tasks: data.nav.status ("idle"/"turn"/"drive"/"avoid"/"align"/"arrived"),
@@ -102,9 +106,19 @@ if isempty(data)
     data.nav.detour      = detourSettings(); % detour tuning (see detourSettings)
 
     % ---- Plot settings ----
+    %   One switch per figure. false = that figure is never created or updated
+    %   (costs nothing). Figure 2 itself belongs to the simulator; plotMap only
+    %   controls what we draw on it.
+    data.plotPoints   = false;  % figure 1: mapped lidar points, 3D (heavy)
+    data.plotMap      = true;   % figure 2: confirmed objects + waypoint marker
+    data.plotClusters = false;  % figure 6: clustered points, one color per cluster (heavy)
+    data.plotHulls    = false;  % figure 7: cluster hulls + track centroids
+    data.plotDetour   = false;   % figure 8: boat-frame obstacle view + detour path on figure 2
+    data.plotSearch   = false;   % figure 9: search grid, waypoints, lidar view
+
     data.maxClusters = 30;      % hull / centroid slots preallocated per frame
     data.maxTracks   = 30;
-    data.plotEvery   = 1;       % update the plots every N-th call (raise to go faster)
+    data.plotEvery   = 5;       % update the plots every N-th call (raise to go faster)
     data.frame       = 0;
     plotXLim = [-30 30];        % East
     plotYLim = [-10 60];        % North
@@ -127,71 +141,77 @@ if isempty(data)
     nClass = numel(data.classNames);
 
     % ---- Figure 1: mapped lidar points (Easting, Northing, Up) ----
-    data.fig1 = figure;
-    data.plot = plot3(0, 0, 0, 'b.');
-    grid on
-    axis equal
-    xlabel('Easting (m)')
-    ylabel('Northing (m)')
-    zlabel('Up (m)')
-    axis([-30 30 -10 60 -5 5]);
+    if data.plotPoints
+        data.fig1 = figure;
+        data.plot = plot3(0, 0, 0, 'b.');
+        grid on
+        axis equal
+        xlabel('Easting (m)')
+        ylabel('Northing (m)')
+        zlabel('Up (m)')
+        axis([-30 30 -10 60 -5 5]);
+    end
 
     % ---- Figure 6: clusters ----
-    data.clusterFig = figure(6);
-    data.clusterAx  = axes(data.clusterFig);
-    data.clusterScatter = scatter(data.clusterAx, nan, nan, 12, 1, 'filled');
-    grid(data.clusterAx, 'on');
-    xlabel(data.clusterAx, 'Easting (m)');
-    ylabel(data.clusterAx, 'Northing (m)');
-    xlim(data.clusterAx, plotXLim);
-    ylim(data.clusterAx, plotYLim);
-    daspect(data.clusterAx, [1 1 1]);
-    colormap(data.clusterAx, lines(data.maxClusters));      % one color per cluster slot
-    clim(data.clusterAx, [0.5, data.maxClusters + 0.5]);
+    if data.plotClusters
+        data.clusterFig = figure(6);
+        data.clusterAx  = axes(data.clusterFig);
+        data.clusterScatter = scatter(data.clusterAx, nan, nan, 12, 1, 'filled');
+        grid(data.clusterAx, 'on');
+        xlabel(data.clusterAx, 'Easting (m)');
+        ylabel(data.clusterAx, 'Northing (m)');
+        xlim(data.clusterAx, plotXLim);
+        ylim(data.clusterAx, plotYLim);
+        daspect(data.clusterAx, [1 1 1]);
+        colormap(data.clusterAx, lines(data.maxClusters));      % one color per cluster slot
+        clim(data.clusterAx, [0.5, data.maxClusters + 0.5]);
+    end
 
     % ---- Figure 7: hulls (left) and centroids (right) ----
-    data.hullFig = figure(7);
-    data.tl = tiledlayout(data.hullFig, 1, 2, 'TileSpacing', 'compact', 'Padding', 'compact');
-    title(data.tl, 'Cluster hulls and centroids');
+    if data.plotHulls
+        data.hullFig = figure(7);
+        data.tl = tiledlayout(data.hullFig, 1, 2, 'TileSpacing', 'compact', 'Padding', 'compact');
+        title(data.tl, 'Cluster hulls and centroids');
 
-    % Left tile: this frame's cluster hulls (red dotted) + remembered track hulls
-    data.hullAx = nexttile(data.tl);
-    hold(data.hullAx, 'on');
-    grid(data.hullAx, 'on');
-    daspect(data.hullAx, [1 1 1]);
-    xlabel(data.hullAx, 'Easting (m)');
-    ylabel(data.hullAx, 'Northing (m)');
-    title(data.hullAx, 'Raw Hulls');
-    xlim(data.hullAx, plotXLim);
-    ylim(data.hullAx, plotYLim);
+        % Left tile: this frame's cluster hulls (red dotted) + remembered track hulls
+        data.hullAx = nexttile(data.tl);
+        hold(data.hullAx, 'on');
+        grid(data.hullAx, 'on');
+        daspect(data.hullAx, [1 1 1]);
+        xlabel(data.hullAx, 'Easting (m)');
+        ylabel(data.hullAx, 'Northing (m)');
+        title(data.hullAx, 'Raw Hulls');
+        xlim(data.hullAx, plotXLim);
+        ylim(data.hullAx, plotYLim);
 
-    data.hHull  = gobjects(data.maxClusters, 1);   % live cluster hulls
-    for k = 1:data.maxClusters
-        data.hHull(k) = patch(data.hullAx, 'Faces', zeros(0, 3), 'Vertices', zeros(0, 2), ...
-            'FaceColor', 'none', 'EdgeColor', 'r', 'LineStyle', ':', 'Visible', 'off');
-        data.hHull(k).UserData = 0;                % slot count last frame (first slot only)
+        data.hHull  = gobjects(data.maxClusters, 1);   % live cluster hulls
+        for k = 1:data.maxClusters
+            data.hHull(k) = patch(data.hullAx, 'Faces', zeros(0, 3), 'Vertices', zeros(0, 2), ...
+                'FaceColor', 'none', 'EdgeColor', 'r', 'LineStyle', ':', 'Visible', 'off');
+            data.hHull(k).UserData = 0;                % slot count last frame (first slot only)
+        end
+        data.hTrack = gobjects(data.maxTracks, 1);     % confirmed track hulls
+        for k = 1:data.maxTracks
+            data.hTrack(k) = patch(data.hullAx, 'Faces', zeros(0, 3), 'Vertices', zeros(0, 2), ...
+                'FaceColor', 'none', 'EdgeColor', [0.5 0.5 0.5], 'Visible', 'off');
+            data.hTrack(k).UserData = 0;
+        end
+        hold(data.hullAx, 'off');
+
+        % Right tile: track centroids. filled = confirmed, hollow = unconfirmed
+        data.centroidAx = nexttile(data.tl);
+        hold(data.centroidAx, 'on');
+        grid(data.centroidAx, 'on');
+        daspect(data.centroidAx, [1 1 1]);
+        xlabel(data.centroidAx, 'Easting (m)');
+        ylabel(data.centroidAx, 'Northing (m)');
+        title(data.centroidAx, 'Centroids');
+        xlim(data.centroidAx, plotXLim);
+        ylim(data.centroidAx, plotYLim);
+        data.centroidConfirmed   = scatter(data.centroidAx, nan, nan, 50, [0 0 0], 'filled');
+        data.centroidUnconfirmed = scatter(data.centroidAx, nan, nan, 50, [0 0 0]);
+        hold(data.centroidAx, 'off');
     end
-    data.hTrack = gobjects(data.maxTracks, 1);     % confirmed track hulls
-    for k = 1:data.maxTracks
-        data.hTrack(k) = patch(data.hullAx, 'Faces', zeros(0, 3), 'Vertices', zeros(0, 2), ...
-            'FaceColor', 'none', 'EdgeColor', [0.5 0.5 0.5], 'Visible', 'off');
-        data.hTrack(k).UserData = 0;
-    end
-    hold(data.hullAx, 'off');
-
-    % Right tile: track centroids. filled = confirmed, hollow = unconfirmed
-    data.centroidAx = nexttile(data.tl);
-    hold(data.centroidAx, 'on');
-    grid(data.centroidAx, 'on');
-    daspect(data.centroidAx, [1 1 1]);
-    xlabel(data.centroidAx, 'Easting (m)');
-    ylabel(data.centroidAx, 'Northing (m)');
-    title(data.centroidAx, 'Centroids');
-    xlim(data.centroidAx, plotXLim);
-    ylim(data.centroidAx, plotYLim);
-    data.centroidConfirmed   = scatter(data.centroidAx, nan, nan, 50, [0 0 0], 'filled');
-    data.centroidUnconfirmed = scatter(data.centroidAx, nan, nan, 50, [0 0 0]);
-    hold(data.centroidAx, 'off');
 
     % ---- Figure 2: the simulator's 2D map (one marker set + one hull line per class) ----
     data.fig2 = findobj('Type', 'figure', 'Number', 2);
@@ -201,18 +221,31 @@ if isempty(data)
     data.ax2 = gca(data.fig2);
     hold(data.ax2, 'on');               % left on, so the simulator can't wipe our objects
 
-    data.fig2Hulls   = gobjects(1, nClass);
-    data.fig2Markers = gobjects(1, nClass);
-    for p = 1:nClass
-        data.fig2Hulls(p) = plot(data.ax2, nan, nan, '-', ...
-            'Color', data.classColors(p, :), 'LineWidth', 1);
-        data.fig2Markers(p) = scatter(data.ax2, nan, nan, 18, 'filled', ...
-            'MarkerFaceColor', data.classColors(p, :), ...
-            'MarkerEdgeColor', data.classColors(p, :));
+    if data.plotMap
+        data.fig2Hulls   = gobjects(1, nClass);
+        data.fig2Markers = gobjects(1, nClass);
+        for p = 1:nClass
+            data.fig2Hulls(p) = plot(data.ax2, nan, nan, '-', ...
+                'Color', data.classColors(p, :), 'LineWidth', 1);
+            data.fig2Markers(p) = scatter(data.ax2, nan, nan, 18, 'filled', ...
+                'MarkerFaceColor', data.classColors(p, :), ...
+                'MarkerEdgeColor', data.classColors(p, :));
+        end
+
+        % Waypoint marker on the simulator map
+        data.waypointPlot = plot(data.ax2, nan, nan, 'bo');
     end
 
-    % Waypoint marker on the simulator map
-    data.waypointPlot = plot(data.ax2, nan, nan, 'bo');
+    % ---- Figure 8 + detour path on figure 2 (obstacle avoidance debugging) ----
+    %   Last in init: needs data.lidar, data.nav.detour and data.ax2
+    if data.plotDetour
+        data.detourPlot = initDetourPlots(data);
+    end
+
+    % ---- Figure 9: search grid ----
+    if data.plotSearch
+        data.searchPlot = initSearchPlot(data.search);
+    end
 end
 
 %% ========================================================================
@@ -231,15 +264,7 @@ LidarFiltered = filterLidar(LidarScan, state, data.lidar);
 [objects, data.cls] = Classify(LidarFiltered, state, data.cls);
 
 %% ========================================================================
-%  4. PLOTTING (property updates only - nothing is created here)
-%  ========================================================================
-data.frame = data.frame + 1;
-if mod(data.frame, data.plotEvery) == 0
-    updatePlots(data, objects);
-end
-
-%% ========================================================================
-%  5. CONTROL
+%  4. CONTROL
 %  ========================================================================
 %   (Task manager goes here later: it picks the active task, and the task sets
 %    data.goal. Navigation below just drives to data.goal.)
@@ -253,19 +278,22 @@ else
         hulls = [hulls; {objects.hull}'];
     end
     % [data.goal, data.search] = search(state, hulls, data.search);   % temporary: until the task manager exists
+
     [commands, data.nav] = waypointControl(state, data.nav, data.goal, ...
         data.cls.clusterHullsInflated, LidarFiltered, data.useAvoidance);
     commands.projectiles = [false false];
 end
 
-% Waypoint marker on the simulator map (hidden when there is no goal)
-if isempty(data.nav.waypoint)
-    set(data.waypointPlot, 'XData', nan, 'YData', nan);
-else
-    set(data.waypointPlot, 'XData', data.nav.waypoint(2), 'YData', data.nav.waypoint(1));
+%% ========================================================================
+%  5. PLOTTING (property updates only - nothing is created here)
+%  ========================================================================
+%   After control, so every figure shows this frame's goal, detour and search.
+data.frame = data.frame + 1;
+if mod(data.frame, data.plotEvery) == 0
+    updatePlots(data, objects, state, LidarFiltered);
 end
 
-drawnow;
+drawnow limitrate;
 
 %% Calibration: average area and height of clusters in view
 if data.objectCal
@@ -273,7 +301,8 @@ if data.objectCal
 end
 
 end
-
+%% ========================================================================
+% END MAIN LOOP
 
 
 %%  LiDAR filtering: raw sensor-frame scan -> 3 x n NED points [N; E; D]
@@ -624,31 +653,43 @@ end
 
 
 function nav = planDetour(nav, state, goalEN, hulls, LidarFiltered)
-% Keeps nav.followPath (detour points [E N]) up to date:
-%   1. drops detour points already reached
-%   2. if not already detouring and a current lidar point is inside the zone,
-%      finds the inflated hull holding that point. If the straight line to the
-%      goal crosses that hull, plans up to 2 corners of it:
-%        SIDE - the corner farthest right or left of the boat->goal line,
-%               whichever is the smaller move
-%        BACK - only if the goal isn't visible from SIDE: walk the corners
-%               toward the goal until it is
-%   A hull that contains the goal is never detoured around (the task's
-%   arrival distance handles a goal on/near an object).
+% Keeps nav.followPath (detour points [E N]) up to date. Same order as the
+% original code: PLAN first (only when not already detouring), THEN drop the
+% detour points already reached. (Dropping first and replanning in the same
+% frame makes the boat replan from short of the corner, over and over.)
 d      = nav.detour;
 boatEN = [state.Pos(2) state.Pos(1)];
 
-% ---- 1. Drop detour points we've already reached ----
+% ---- 1. Not detouring: plan one if something blocks the way ----
+if isempty(nav.followPath)
+    [nav.followPath, nav.followHull] = newDetour(state, boatEN, goalEN, hulls, LidarFiltered, d);
+end
+
+% ---- 2. Drop detour points we've already reached ----
 while ~isempty(nav.followPath) && norm(nav.followPath(1, :) - boatEN) < d.followReach
     nav.followPath(1, :) = [];
 end
 if isempty(nav.followPath)
     nav.followHull = zeros(0, 2);
-else
-    return                                  % still detouring: no replanning
 end
 
-% ---- 2. Anything in the zone? (current scan, world -> boat frame) ----
+end
+
+
+function [path, hull] = newDetour(state, boatEN, goalEN, hulls, LidarFiltered, d)
+% If a current lidar point is inside the zone, find the inflated hull holding
+% that point. If the straight line to the goal crosses that hull, plan up to
+% 2 corners of it:
+%   SIDE - the corner farthest right or left of the boat->goal line,
+%          whichever is the smaller move
+%   BACK - only if the goal isn't visible from SIDE: walk the corners toward
+%          the goal until it is
+% A hull that contains the goal is never detoured around (the task's arrival
+% distance handles a goal on/near an object). No detour = empty path and hull.
+path = zeros(0, 2);
+hull = zeros(0, 2);
+
+% ---- Anything in the zone? (current scan, world -> boat frame) ----
 if isempty(LidarFiltered) || norm(goalEN - boatEN) < eps
     return
 end
@@ -669,7 +710,6 @@ zoneIdx = find(inZone);
 hitEN   = boatEN + rel(zoneIdx(i), :);
 
 % ---- Which inflated hull is that point inside? ----
-hull = [];
 for k = 1:numel(hulls)
     candidate = hulls{k};
     if size(candidate, 1) >= 4 && ...
@@ -684,6 +724,7 @@ end
 
 % ---- Only go around it if it blocks the straight line to the goal ----
 if isempty(hull) || ~segmentHitsHull(boatEN, goalEN, hull)
+    hull = zeros(0, 2);
     return
 end
 
@@ -704,7 +745,7 @@ if abs(rightV) <= abs(leftV)
 else
     sideIdx = leftIdx;
 end
-nav.followPath = corners(sideIdx, :);
+path = corners(sideIdx, :);
 
 % BACK point: only if the goal isn't visible from the side point.
 % Walk the corners toward the back until the goal is visible.
@@ -724,10 +765,8 @@ if segmentHitsHull(corners(sideIdx, :), goalEN, hull)
             break                                       % goal visible from here
         end
     end
-    nav.followPath(2, :) = corners(idx, :);
+    path(2, :) = corners(idx, :);
 end
-
-nav.followHull = hull;
 
 end
 
@@ -748,93 +787,314 @@ samples  = p1 + linspace(0, 1, nSamples)' .* (p2 - p1);
 hits = any(inside & ~onEdge);
 end
 
-%%  Plot updates - set properties on handles made in the init block
-function updatePlots(data, objects)
+%%  Detour plots (only used when data.plotDetour is true)
+function h = initDetourPlots(data)
+% Figure 8: boat-frame view ("boat-up": forward points up the screen, right
+% points right, so y is plotted on the horizontal axis and x on the vertical).
+% Figure 2: detour path (magenta) on the simulator map.
+d  = data.nav.detour;
+bl = data.lidar.boatHalfLength;
+bw = data.lidar.boatHalfWidth;
+h.range = 10;                      % m shown around the boat
+
+h.fig = figure(8);
+h.ax  = axes(h.fig);
+hold(h.ax, 'on');
+grid(h.ax, 'on');
+axis(h.ax, 'equal');
+xlim(h.ax, [-h.range h.range]);
+ylim(h.ax, [-h.range h.range]);
+xlabel(h.ax, 'Right, y (m)');
+ylabel(h.ax, 'Forward, x (m)');
+
+% Things that never move: boat outline (self-return box), forward arrow, zone
+plot(h.ax, [-bw bw bw -bw -bw], [bl bl -bl -bl bl], 'k-', 'LineWidth', 2);
+quiver(h.ax, 0, 0, 0, bl + 0.5, 0, 'k', 'LineWidth', 2, 'MaxHeadSize', 1);
+h.zone = plot(h.ax, ...
+    [-d.zoneHalfWidth d.zoneHalfWidth d.zoneHalfWidth -d.zoneHalfWidth -d.zoneHalfWidth], ...
+    [ d.zoneFront     d.zoneFront    -d.zoneBack     -d.zoneBack      d.zoneFront], ...
+    'm--', 'LineWidth', 1.5);
+
+% Things that change every frame start empty
+h.allHulls   = plot(h.ax, nan, nan, '-', 'Color', [0.6 0.6 0.6], 'LineWidth', 1);
+h.clear      = plot(h.ax, nan, nan, 'b.', 'MarkerSize', 6);
+h.hit        = plot(h.ax, nan, nan, 'r.', 'MarkerSize', 12);
+h.followHull = plot(h.ax, nan, nan, '-', 'Color', [1 0.5 0], 'LineWidth', 1.5);
+h.path       = plot(h.ax, nan, nan, 'c.-', 'LineWidth', 2, 'MarkerSize', 10);
+h.steer      = plot(h.ax, nan, nan, 'g-', 'LineWidth', 2);
+hold(h.ax, 'off');
+
+legend(h.ax, [h.allHulls h.zone h.clear h.hit h.followHull h.path h.steer], ...
+    {'Inflated hulls', 'Zone', 'Lidar (clear)', 'Lidar (in zone)', ...
+     'Avoided hull', 'Detour path', 'Steer direction'}, ...
+    'Location', 'northeastoutside');
+
+% Figure 2: detour path (axes already on hold from the init block)
+h.mapPath = plot(data.ax2, nan, nan, 'm.-', 'LineWidth', 1.5, 'MarkerSize', 8);
+end
+
+
+function updateDetourPlots(h, nav, state, LidarFiltered, hulls)
+% Property updates only. World [E N] -> boat frame [x y] = (world - boatEN) * toWorld'
+d       = nav.detour;
+boatEN  = [state.Pos(2) state.Pos(1)];
+yaw     = state.rot(3);
+toWorld = [sin(yaw)  cos(yaw);     % row 1: boat forward in [E N]
+           cos(yaw) -sin(yaw)];    % row 2: boat right   in [E N]
+
+% ---- Lidar: blue = clear, red = inside the zone ----
+rel    = [LidarFiltered(2, :)' - boatEN(1), LidarFiltered(1, :)' - boatEN(2)];
+xy     = rel * toWorld';
+inZone = xy(:, 1) < d.zoneFront & xy(:, 1) > -d.zoneBack & abs(xy(:, 2)) < d.zoneHalfWidth;
+set(h.clear, 'XData', xy(~inZone, 2), 'YData', xy(~inZone, 1));
+set(h.hit,   'XData', xy( inZone, 2), 'YData', xy( inZone, 1));
+
+% ---- All inflated hulls (grey), stacked with NaN between them ----
+allXY = nan(1, 2);
+for k = 1:numel(hulls)
+    hk = hulls{k};
+    if size(hk, 1) >= 4
+        allXY = [allXY; (hk - boatEN) * toWorld'; nan(1, 2)]; %#ok<AGROW>
+    end
+end
+set(h.allHulls, 'XData', allXY(:, 2), 'YData', allXY(:, 1));
+
+% ---- Hull being avoided (orange) and detour path from the boat (cyan) ----
+if isempty(nav.followPath)
+    set(h.followHull, 'XData', nan, 'YData', nan);
+    set(h.path,       'XData', nan, 'YData', nan);
+    set(h.mapPath,    'XData', nan, 'YData', nan);
+else
+    hullXY = (nav.followHull - boatEN) * toWorld';
+    pathXY = [0 0; (nav.followPath - boatEN) * toWorld'];
+    set(h.followHull, 'XData', hullXY(:, 2), 'YData', hullXY(:, 1));
+    set(h.path,       'XData', pathXY(:, 2), 'YData', pathXY(:, 1));
+    set(h.mapPath,    'XData', [boatEN(1); nav.followPath(:, 1)], ...
+                      'YData', [boatEN(2); nav.followPath(:, 2)]);
+end
+
+% ---- Green line: direction to the point being steered to ----
+if ~isempty(nav.followPath)
+    target = nav.followPath(1, :);
+elseif ~isempty(nav.waypoint)
+    target = [nav.waypoint(2) nav.waypoint(1)];
+else
+    target = [];
+end
+if isempty(target)
+    set(h.steer, 'XData', nan, 'YData', nan);
+else
+    bearing = wrapToPi(atan2(target(1) - boatEN(1), target(2) - boatEN(2)) - yaw);  % + = to the right
+    set(h.steer, 'XData', [0 4 * sin(bearing)], 'YData', [0 4 * cos(bearing)]);
+end
+
+% Title shows what navigation is doing
+h.ax.Title.String = "nav: " + nav.status;
+end
+
+%%  Search plot (only used when data.plotSearch is true)
+function h = initSearchPlot(S)
+% Figure 9: seen grid (white = not seen, green = seen), search area, waypoints
+% (hollow = to do, filled = done, % = patch coverage), active waypoint with its
+% arrival circle, and the boat with its lidar view cone.
+s = S.settings;
+h.theta = linspace(0, 2*pi, 60);
+
+h.fig = figure(9);
+h.ax  = axes(h.fig);
+
+% Seen grid as an image (rows = North, cols = East)
+h.img = image(h.ax, S.cellE(1, :), S.cellN(:, 1), double(S.seen), 'CDataMapping', 'scaled');
+colormap(h.ax, [1 1 1; 0.7 0.9 0.7]);   % 0 = not seen (white), 1 = seen (green)
+clim(h.ax, [0 1]);
+axis(h.ax, 'xy');                        % North up
+h.ax.Layer = 'top';                      % grid lines drawn over the image
+hold(h.ax, 'on');
+grid(h.ax, 'on');
+daspect(h.ax, [1 1 1]);
+xlim(h.ax, s.mapEast);
+ylim(h.ax, s.mapNorth);
+xlabel(h.ax, 'Easting (m)');
+ylabel(h.ax, 'Northing (m)');
+
+% Search area (waypoint grid extents), never moves
+plot(h.ax, s.eastRange([1 2 2 1 1]), s.northRange([1 1 2 2 1]), 'k--', 'LineWidth', 1);
+
+% Things that change every frame start empty
+h.pending = plot(h.ax, nan, nan, 'ko', 'MarkerSize', 8, 'LineWidth', 1.5);
+h.done    = plot(h.ax, nan, nan, 'o', 'MarkerSize', 8, ...
+                 'MarkerFaceColor', [0 0.6 0], 'MarkerEdgeColor', [0 0.6 0]);
+h.current = plot(h.ax, nan, nan, 'rp', 'MarkerSize', 14, 'MarkerFaceColor', 'r');
+h.arrive  = plot(h.ax, nan, nan, 'r-', 'LineWidth', 1);
+h.fov     = plot(h.ax, nan, nan, 'b-', 'LineWidth', 1);
+h.boat    = plot(h.ax, nan, nan, 'b.', 'MarkerSize', 20);
+
+% Patch coverage label next to each waypoint
+h.labels = gobjects(S.nWp, 1);
+for k = 1:S.nWp
+    h.labels(k) = text(h.ax, S.waypoints(k, 2) + 1, S.waypoints(k, 1) + 1, '0%', 'FontSize', 8);
+end
+hold(h.ax, 'off');
+
+legend(h.ax, [h.pending h.done h.current h.fov], ...
+    {'Waypoint (to do)', 'Waypoint (done)', 'Active waypoint', 'Lidar view'}, ...
+    'Location', 'northeastoutside');
+end
+
+
+function updateSearchPlot(h, S, state)
+% Property updates only.
+s  = S.settings;
+wp = S.waypoints;                        % [N E]
+
+% Seen grid
+set(h.img, 'CData', double(S.seen));
+
+% Waypoints: to do / done
+set(h.pending, 'XData', wp(~S.done, 2), 'YData', wp(~S.done, 1));
+set(h.done,    'XData', wp( S.done, 2), 'YData', wp( S.done, 1));
+
+% Active waypoint and its arrival circle
+if S.current > 0
+    c = wp(S.current, :);
+    set(h.current, 'XData', c(2), 'YData', c(1));
+    set(h.arrive,  'XData', c(2) + S.arriveRadius * cos(h.theta), ...
+                   'YData', c(1) + S.arriveRadius * sin(h.theta));
+else
+    set(h.current, 'XData', nan, 'YData', nan);
+    set(h.arrive,  'XData', nan, 'YData', nan);
+end
+
+% Boat and lidar view cone (what search marks as seen)
+bN  = state.Pos(1);
+bE  = state.Pos(2);
+ang = state.rot(3) + linspace(-1, 1, 30) * deg2rad(s.fov) / 2;
+set(h.boat, 'XData', bE, 'YData', bN);
+set(h.fov,  'XData', [bE, bE + s.seenRadius * sin(ang), bE], ...
+            'YData', [bN, bN + s.seenRadius * cos(ang), bN]);
+
+% Patch coverage labels
+for k = 1:S.nWp
+    h.labels(k).String = sprintf('%.0f%%', 100 * S.coverage(k));
+end
+
+% Title: status, pass number, how much of the search area is seen
+h.ax.Title.String = sprintf('Search: %s | pass %d | area seen %.0f%%', ...
+    S.status, S.passes + 1, 100 * mean(S.seen(S.counted)));
+end
+
+%%  Plot updates - the ONE place every figure is updated (handles made in the init block)
+function updatePlots(data, objects, state, LidarFiltered)
 cls = data.cls;
 
 % ---- Figure 1: mapped points ----
-set(data.plot, 'XData', cls.points(2, :), ...
-               'YData', cls.points(1, :), ...
-               'ZData', -cls.points(3, :));
-
-% ---- Figure 6: clustered (non-noise) points, one color per cluster ----
-if isempty(cls.clusterLabels)
-    keep = false(0, 1);
-else
-    keep = cls.clusterLabels > 0;
+if data.plotPoints
+    set(data.plot, 'XData', cls.points(2, :), ...
+                   'YData', cls.points(1, :), ...
+                   'ZData', -cls.points(3, :));
 end
 
-if any(keep)
-    pts = cls.points(:, keep);
-    lab = mod(cls.clusterLabels(keep) - 1, data.maxClusters) + 1;   % wrap into palette
-    set(data.clusterScatter, 'XData', pts(2, :)', 'YData', pts(1, :)', 'CData', lab);
-else
-    set(data.clusterScatter, 'XData', nan, 'YData', nan, 'CData', 1);
+% ---- Figure 6: clustered (non-noise) points, one color per cluster ----
+if data.plotClusters
+    if isempty(cls.clusterLabels)
+        keep = false(0, 1);
+    else
+        keep = cls.clusterLabels > 0;
+    end
+
+    if any(keep)
+        pts = cls.points(:, keep);
+        lab = mod(cls.clusterLabels(keep) - 1, data.maxClusters) + 1;   % wrap into palette
+        set(data.clusterScatter, 'XData', pts(2, :)', 'YData', pts(1, :)', 'CData', lab);
+    else
+        set(data.clusterScatter, 'XData', nan, 'YData', nan, 'CData', 1);
+    end
 end
 
 % ---- Figure 7, left: this frame's cluster hulls ----
-valid = find(cls.clusterAreas > 0);
-setPatchPool(data.hHull, cls.clusterHulls(valid), []);
+if data.plotHulls
+    valid = find(cls.clusterAreas > 0);
+    setPatchPool(data.hHull, cls.clusterHulls(valid), []);
 
-% ---- Figure 7: tracks (left = remembered hulls, right = centroids) ----
-tracks = cls.tracks;
+    % ---- Figure 7: tracks (left = remembered hulls, right = centroids) ----
+    tracks = cls.tracks;
 
-if isempty(tracks)
-    setPatchPool(data.hTrack, {}, []);
-    set(data.centroidConfirmed,   'XData', nan, 'YData', nan, 'CData', [0 0 0]);
-    set(data.centroidUnconfirmed, 'XData', nan, 'YData', nan, 'CData', [0 0 0]);
-else
-    % Color of each track from the class table (grey if UNKNOWN)
-    [~, row] = ismember([tracks.className], data.classNames);
-    row(row == 0) = numel(data.classNames);
-    colors  = data.classColors(row, :);
-    centers = vertcat(tracks.center);            % [E N]
-    conf    = [tracks.confirmed];
+    if isempty(tracks)
+        setPatchPool(data.hTrack, {}, []);
+        set(data.centroidConfirmed,   'XData', nan, 'YData', nan, 'CData', [0 0 0]);
+        set(data.centroidUnconfirmed, 'XData', nan, 'YData', nan, 'CData', [0 0 0]);
+    else
+        % Color of each track from the class table (grey if UNKNOWN)
+        [~, row] = ismember([tracks.className], data.classNames);
+        row(row == 0) = numel(data.classNames);
+        colors  = data.classColors(row, :);
+        centers = vertcat(tracks.center);            % [E N]
+        conf    = [tracks.confirmed];
 
-    % Confirmed track hulls
-    confIdx = find(conf);
-    hulls   = {tracks(confIdx).hull};
-    hasHull = cellfun(@(h) size(h, 1) >= 3, hulls);
-    setPatchPool(data.hTrack, hulls(hasHull), colors(confIdx(hasHull), :));
+        % Confirmed track hulls
+        confIdx = find(conf);
+        hulls   = {tracks(confIdx).hull};
+        hasHull = cellfun(@(h) size(h, 1) >= 3, hulls);
+        setPatchPool(data.hTrack, hulls(hasHull), colors(confIdx(hasHull), :));
 
-    % Centroids: filled = confirmed, hollow = unconfirmed
-    setScatter(data.centroidConfirmed,   centers(conf, :),  colors(conf, :));
-    setScatter(data.centroidUnconfirmed, centers(~conf, :), colors(~conf, :));
+        % Centroids: filled = confirmed, hollow = unconfirmed
+        setScatter(data.centroidConfirmed,   centers(conf, :),  colors(conf, :));
+        setScatter(data.centroidUnconfirmed, centers(~conf, :), colors(~conf, :));
+    end
 end
 
 % ---- Figure 2: confirmed objects on the simulator map ----
-if isempty(objects)
-    objNames   = strings(1, 0);
-    objCenters = zeros(0, 2);
-else
-    objNames   = [objects.className];
-    objCenters = vertcat(objects.center);
+if data.plotMap
+    if isempty(objects)
+        objNames   = strings(1, 0);
+        objCenters = zeros(0, 2);
+    else
+        objNames   = [objects.className];
+        objCenters = vertcat(objects.center);
+    end
+
+    for p = 1:numel(data.classNames)
+        members = find(objNames == data.classNames(p));
+
+        if isempty(members)
+            set(data.fig2Markers(p), 'XData', nan, 'YData', nan);
+            set(data.fig2Hulls(p),   'XData', nan, 'YData', nan);
+            continue
+        end
+
+        set(data.fig2Markers(p), 'XData', objCenters(members, 1), ...
+                                 'YData', objCenters(members, 2));
+
+        % Stack the hulls into one line with NaN between them (so each draws separately)
+        hullsE = [];
+        hullsN = [];
+        for i = members
+            h = objects(i).hull;
+            if size(h, 1) >= 3
+                hullsE = [hullsE; h(:, 1); NaN];
+                hullsN = [hullsN; h(:, 2); NaN];
+            end
+        end
+        if isempty(hullsE), hullsE = nan; hullsN = nan; end
+        set(data.fig2Hulls(p), 'XData', hullsE, 'YData', hullsN);
+    end
+
+    % ---- Figure 2: waypoint marker (hidden when there is no goal) ----
+    if isempty(data.nav.waypoint)
+        set(data.waypointPlot, 'XData', nan, 'YData', nan);
+    else
+        set(data.waypointPlot, 'XData', data.nav.waypoint(2), 'YData', data.nav.waypoint(1));
+    end
 end
 
-for p = 1:numel(data.classNames)
-    members = find(objNames == data.classNames(p));
+% ---- Figure 8 + detour path on figure 2 (obstacle avoidance) ----
+if data.plotDetour
+    updateDetourPlots(data.detourPlot, data.nav, state, LidarFiltered, cls.clusterHullsInflated);
+end
 
-    if isempty(members)
-        set(data.fig2Markers(p), 'XData', nan, 'YData', nan);
-        set(data.fig2Hulls(p),   'XData', nan, 'YData', nan);
-        continue
-    end
-
-    set(data.fig2Markers(p), 'XData', objCenters(members, 1), ...
-                             'YData', objCenters(members, 2));
-
-    % Stack the hulls into one line with NaN between them (so each draws separately)
-    hullsE = [];
-    hullsN = [];
-    for i = members
-        h = objects(i).hull;
-        if size(h, 1) >= 3
-            hullsE = [hullsE; h(:, 1); NaN]; %#ok<AGROW>
-            hullsN = [hullsN; h(:, 2); NaN]; %#ok<AGROW>
-        end
-    end
-    if isempty(hullsE), hullsE = nan; hullsN = nan; end
-    set(data.fig2Hulls(p), 'XData', hullsE, 'YData', hullsN);
+% ---- Figure 9: search grid ----
+if data.plotSearch
+    updateSearchPlot(data.searchPlot, data.search, state);
 end
 
 end
