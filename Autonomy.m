@@ -65,6 +65,14 @@ if isempty(data)
         data.joy = sim3d.io.Joystick(ID=1);
     end
 
+    % ---- Task Manager ----
+    data.hasSelected = false;
+    data.missionTasks = ["StartGate"]; % Dictates Priority. Case Sensitive! Use double quotes!
+    % tasks: ["ReturnToHome", "StartGate", "FollowThePath", "ScanTheCode", "SpeedGate", "DeliveryTask", "Docking"]
+    % search is not a task but a defaulting state.
+    data.selectedTask = "";
+    data.missionSeachList = ones(length(data.missionTasks)); % binary array
+
     % ---- Goal (the ONLY input to navigation) ----
     %   Tasks (search, gates, dock, ...) write [N E yaw] here (yaw in rad, NED;
     %   NaN = no final yaw, end facing the direction of travel); [] = no goal,
@@ -78,6 +86,10 @@ if isempty(data)
     % (same idea as running Classify once on an empty point set below)
     data.search = [];
     [~, data.search] = search(state, {}, data.search);
+    % more stuff for other tasks if needed here.....
+    data.StartGate = [];
+
+
 
     % ---- Navigation (waypointControl) ----
     %   Read-only for tasks: data.nav.status ("idle"/"turn"/"drive"/"avoid"/"align"/"arrived"),
@@ -277,11 +289,91 @@ else
     if ~isempty(objects)
         hulls = [hulls; {objects.hull}'];
     end
-    % [data.goal, data.search] = search(state, hulls, data.search);   % temporary: until the task manager exists
 
+    %% ===================
+    %  4a. TASK MANAGER
+    %  ===================
+    % 1) run find task for every task according to priority
+    % 2) if true, "lock" or select that task. dont run find tasks anymore
+    % 3) loop through selected task function/script until complete
+    % 4) after completion, free up selection and repeat
+    
+    if (data.hasSelected == false)
+        isReady = false;
+        for i=1:length(data.missionSeachList)
+            % for all specified missions run findTask for not completed
+            if data.missionSeachList(i)
+                switch data.missionTasks(i)
+                    % ['ReturnToHome', 'StartGate', 'FollowThePath', 'ScanTheCode', 'SpeedGate', 'DeliveryTask', 'Docking']
+                    % order does not matter here, only the order of the missionTasks array
+                    case "ReturnToHome"
+                        % isReady = ReturnToHome.findTask( skdfsekfj );
+                    case "StartGate"
+                        isReady = StartGate.findTask(state, objects);
+                    case "FollowThePath"
+                        % isReady = FollowThePath.findTask( skdfsekfj );
+                    case "ScanTheCode"
+                        % isReady = ScanTheCode.findTask( skdfsekfj );
+                    case "SpeedGate"
+                        % isReady = SpeedGate.findTask( skdfsekfj );
+                    case "DeliveryTask"
+                        % isReady = DeliveryTask.findTask( skdfsekfj );
+                    case "Docking"
+                        % isReady = Docking.findTask( skdfsekfj );
+                    otherwise
+                        fprintf("Unknown Task! what is this: %s \n", data.missionTasks(i));
+                end  
+                % stop the loop and select the task if ready
+                if isReady
+                    data.missionSeachList(i) = 0; % stop findTask for that task
+                    data.selectedTask = data.missionTasks(i);
+                    data.hasSelected = true;
+                    break;
+                end
+            end
+        end
+        % if nothing selected, do search
+        if (isReady == false)
+            data.selectedTask = "no task: searching...";
+        end
+    end
+
+    % Autonomy Selection
+    projectileCMD = [false false];
+    isComplete = false;
+    switch data.selectedTask
+        % tasking
+        % ['ReturnToHome', 'StartGate', 'FollowThePath', 'ScanTheCode', ...
+        %   ...   'SpeedGate', 'DeliveryTask', 'Docking']
+        % order does not matter here, only the order of the missionTasks array
+        case "ReturnToHome"
+            % [data.goal, data.ReturnToHome] = ReturnToHome.autonomy( skdfsekfj );
+        case "StartGate"
+            [data.goal, isComplete, data.StartGate] = StartGate.autonomy(state, objects, data.StartGate);
+        case "FollowThePath"
+            % [data.goal, data.FollowThePath] = FollowThePath.autonomy( skdfsekfj );
+        case "ScanTheCode"
+            % [data.goal, scanthecode, data.ScanTheCode] = ScanTheCode.autonomy( skdfsekfj );
+        case "SpeedGate"
+            % [data.goal, data.SpeedGate] = SpeedGate.autonomy( skdfsekfj );
+        case "DeliveryTask"
+            % [data.goal, projectileCMD, data.DeliveryTask] = DeliveryTask.autonomy( skdfsekfj );
+        case "Docking"
+            % [data.goal, data.Docking] = Docking.autonomy( skdfsekfj );
+        otherwise
+            % if nothing selected, do search
+            [data.goal, data.search] = search(state, hulls, data.search);
+    end
+    % go back to finding tasks if the selectedTask returns complete
+    if isComplete
+        data.selectedTask = "";
+        data.hasSelected = false;
+    end
+    
+    % waypoint command
     [commands, data.nav] = waypointControl(state, data.nav, data.goal, ...
         data.cls.clusterHullsInflated, LidarFiltered, data.useAvoidance);
-    commands.projectiles = [false false];
+    commands.projectiles = projectileCMD;
 end
 
 %% ========================================================================
@@ -293,7 +385,8 @@ if mod(data.frame, data.plotEvery) == 0
     updatePlots(data, objects, state, LidarFiltered);
 end
 
-drawnow limitrate;
+% drawnow limitrate;
+drawnow;
 
 %% Calibration: average area and height of clusters in view
 if data.objectCal
