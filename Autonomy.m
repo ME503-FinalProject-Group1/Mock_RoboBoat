@@ -67,27 +67,32 @@ if isempty(data)
 
     % ---- Task Manager ----
     data.hasSelected = false;
-    data.missionTasks = ["StartGate"]; % Dictates Priority. Case Sensitive! Use double quotes!
+    data.missionTasks = ["StartGate", "FollowThePath"]; % Dictates Priority. Case Sensitive! Use double quotes!
     % tasks: ["ReturnToHome", "StartGate", "FollowThePath", "ScanTheCode", "SpeedGate", "DeliveryTask", "Docking"]
     % search is not a task but a defaulting state.
     data.selectedTask = "";
-    data.missionSeachList = ones(length(data.missionTasks)); % binary array
+
+    % data.missionSeachList = ones(length(data.missionTasks)); % binary array
+    data.missionSeachList = ones(1, numel(data.missionTasks)); % binary array
+
 
     % ---- Goal (the ONLY input to navigation) ----
     %   Tasks (search, gates, dock, ...) write [N E yaw] here (yaw in rad, NED;
     %   NaN = no final yaw, end facing the direction of travel); [] = no goal,
     %   hold still. waypointControl drives to whatever is in data.goal.
-    % data.goal = [];
-    data.goal = [57 0 pi]; % uncomment to test navigation on its own (end facing East)
+    data.goal = [];
+    % data.goal = [57 0 pi]; % uncomment to test navigation on its own (end facing East)
     data.useAvoidance = true;   % tasks may set false (e.g. docking), then back to true when done
 
     % ---- Task init ----
     % Search memory: run once so the grid exists for the search plot
     % (same idea as running Classify once on an empty point set below)
+    data.roi = [];      % ROI_Query memory
     data.search = [];
     [~, data.search] = search(state, {}, data.search);
     % more stuff for other tasks if needed here.....
     data.StartGate = [];
+    data.FollowThePath = [];
 
 
 
@@ -102,7 +107,7 @@ if isempty(data)
     data.nav.lastYawErr  = [];
     data.nav.lastDistErr = [];
     data.nav.dt          = 0.1;     % s, assumed control period for the D terms
-    data.nav.yawKP       = 0.5;
+    data.nav.yawKP       = 5.0;
     data.nav.yawKD       = 0.3;
     data.nav.forwardKP   = 0.2;
     data.nav.forwardKD   = 0.02;
@@ -126,7 +131,8 @@ if isempty(data)
     data.plotClusters = false;  % figure 6: clustered points, one color per cluster (heavy)
     data.plotHulls    = false;  % figure 7: cluster hulls + track centroids
     data.plotDetour   = false;   % figure 8: boat-frame obstacle view + detour path on figure 2
-    data.plotSearch   = false;   % figure 9: search grid, waypoints, lidar view
+    data.plotSearch   = true;   % figure 9: search grid, waypoints, lidar view
+    data.plotROI      = false;   % figure 4: camera image with A0 color boxes
 
     data.maxClusters = 30;      % hull / centroid slots preallocated per frame
     data.maxTracks   = 30;
@@ -162,6 +168,11 @@ if isempty(data)
         ylabel('Northing (m)')
         zlabel('Up (m)')
         axis([-30 30 -10 60 -5 5]);
+    end
+
+    % ---- Figure 4: camera image with A0 color boxes ----
+    if data.plotROI
+        data.roiPlot = initROIPlot(cameraImage);
     end
 
     % ---- Figure 6: clusters ----
@@ -269,17 +280,17 @@ end
 LidarFiltered = filterLidar(LidarScan, state, data.lidar);
 
 %% ========================================================================
-%  3. CLASSIFICATION (filtered points -> object list)
+%  3. CLASSIFICATION + COLORS (filtered points -> object list | 
 %  ========================================================================
 %   objects  - confirmed objects (id, className, center [E N], area, height, hull, ...)
 %   data.cls - classifier memory; also holds points/clusters/tracks for plotting
 [objects, data.cls] = Classify(LidarFiltered, state, data.cls);
+% Colors from the camera: adds objects(i).color ("red"/"green"/"unknown" for A0s)
+[objects, data.roi] = ROI_Query.classifyColors(cameraImage, state, objects, data.roi);
 
 %% ========================================================================
 %  4. CONTROL
-%  ========================================================================
-%   (Task manager goes here later: it picks the active task, and the task sets
-%    data.goal. Navigation below just drives to data.goal.)
+% RC check
 if data.useRC
     commands = rcControl(data);
 else
@@ -311,7 +322,7 @@ else
                     case "StartGate"
                         isReady = StartGate.findTask(state, objects);
                     case "FollowThePath"
-                        % isReady = FollowThePath.findTask( skdfsekfj );
+                        [isReady, data.FollowThePath] = FollowThePath.findTask(state, objects, data.FollowThePath);
                     case "ScanTheCode"
                         % isReady = ScanTheCode.findTask( skdfsekfj );
                     case "SpeedGate"
@@ -351,7 +362,7 @@ else
         case "StartGate"
             [data.goal, isComplete, data.StartGate] = StartGate.autonomy(state, objects, data.StartGate);
         case "FollowThePath"
-            % [data.goal, data.FollowThePath] = FollowThePath.autonomy( skdfsekfj );
+            [data.goal, isComplete, data.FollowThePath] = FollowThePath.autonomy(state, objects, data.nav, data.FollowThePath);        
         case "ScanTheCode"
             % [data.goal, scanthecode, data.ScanTheCode] = ScanTheCode.autonomy( skdfsekfj );
         case "SpeedGate"
@@ -382,7 +393,7 @@ end
 %   After control, so every figure shows this frame's goal, detour and search.
 data.frame = data.frame + 1;
 if mod(data.frame, data.plotEvery) == 0
-    updatePlots(data, objects, state, LidarFiltered);
+    updatePlots(data, objects, state, LidarFiltered, cameraImage);
 end
 
 % drawnow limitrate;
@@ -1077,7 +1088,7 @@ h.ax.Title.String = sprintf('Search: %s | pass %d | area seen %.0f%%', ...
 end
 
 %%  Plot updates - the ONE place every figure is updated (handles made in the init block)
-function updatePlots(data, objects, state, LidarFiltered)
+function updatePlots(data, objects, state, LidarFiltered, cameraImage)
 cls = data.cls;
 
 % ---- Figure 1: mapped points ----
@@ -1190,6 +1201,10 @@ if data.plotSearch
     updateSearchPlot(data.searchPlot, data.search, state);
 end
 
+% ---- Figure 4: camera image with A0 color boxes ----
+if data.plotROI
+    updateROIPlot(data.roiPlot, cameraImage, data.roi);
+end
 end
 
 %%    filling in colors
@@ -1223,4 +1238,46 @@ if isempty(centers)
 else
     set(h, 'XData', centers(:, 1), 'YData', centers(:, 2), 'CData', colors);
 end
+end
+
+%%  ROI plot (only used when data.plotROI is true)
+function h = initROIPlot(cameraImage)
+% Figure 4: camera image with a box on every A0 that got a vote this frame.
+% Box color = the buoy's current color: red, green, or yellow (unknown yet).
+if isempty(cameraImage)
+    cameraImage = zeros(464, 618, 3, 'uint8');   % placeholder until a frame arrives
+end
+h.fig = figure(3);
+h.ax  = axes(h.fig);
+h.img = imshow(cameraImage, 'Parent', h.ax);
+hold(h.ax, 'on');
+h.red     = plot(h.ax, nan, nan, 'r-', 'LineWidth', 1.5);
+h.green   = plot(h.ax, nan, nan, 'g-', 'LineWidth', 1.5);
+h.unknown = plot(h.ax, nan, nan, 'y-', 'LineWidth', 1.5);
+hold(h.ax, 'off');
+end
+
+
+function updateROIPlot(h, cameraImage, roi)
+% Property updates only.
+if ~isempty(cameraImage)
+    set(h.img, 'CData', cameraImage);
+end
+if isempty(roi) || ~isfield(roi, 'boxes')
+    return
+end
+names = ["red" "green" "unknown"];
+lines = [h.red h.green h.unknown];
+for c = 1:3
+    rects = roi.boxes(roi.boxColor == names(c), :);
+    x = nan;
+    y = nan;
+    for k = 1:size(rects, 1)
+        r = rects(k, :);    % [x y w h]
+        x = [x, r(1), r(1)+r(3), r(1)+r(3), r(1),      r(1), nan]; %#ok<AGROW>
+        y = [y, r(2), r(2),      r(2)+r(4), r(2)+r(4), r(2), nan]; %#ok<AGROW>
+    end
+    set(lines(c), 'XData', x, 'YData', y);
+end
+h.ax.Title.String = sprintf('ROIs');
 end

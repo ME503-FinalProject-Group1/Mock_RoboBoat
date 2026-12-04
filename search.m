@@ -111,23 +111,20 @@ function s = defineSettings()
 % Search area (waypoint grid)
 s.northRange = [10 50];          % m, first/last waypoint row (North)
 s.eastRange  = [-20 20];         % m, first/last waypoint column (East)
-s.spacing    = [20 20];          % m, [North East] target spacing between waypoints
+s.spacing    = [10 10];          % m, [North East] target spacing between waypoints
                                  %    (rounded so the ranges' ends are always waypoints)
 
 % Map / seen grid
-s.mapNorth   = [10 50];           % m, map limits (North)
+s.mapNorth   = [10 50];          % m, map limits (North)
 s.mapEast    = [-20 20];         % m, map limits (East)
 s.cellSize   = 1.0;              % m, seen-grid resolution
 s.seenRadius = 12;               % m, cells closer than this to the boat are "seen".
-                                 %    Set to the range where your smallest object
-                                 %    still clusters AND classifies.
-s.fov        = 120;              % deg, lidar horizontal field of view (centered on
-                                 %    the bow). 360 = sees all around.
+s.fov        = 120;              % deg, lidar horizontal field of view
 
 % Waypoint completion
 s.doneFraction = 0.95;           % patch this fraction seen = waypoint done
 s.arriveRadius = 1.0;            % m, normal arrival distance (keep >= nav.CEP99)
-s.objectMargin = 1.0;            % m, clearance kept from a hull when a
+s.objectMargin = 2.0;            % m, clearance kept from a hull when a
                                  %    waypoint lands on/near it
 
 % After every waypoint is done

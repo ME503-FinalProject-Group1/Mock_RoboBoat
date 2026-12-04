@@ -76,7 +76,7 @@ s.dbscanMinPts = 10;                 % points needed to form a cluster
 s.minDetectDist = 1.0;               % m, clusters closer than this are our own boat
 
 % Obstacle inflation (obstacle avoidance only; class limits use the raw hull)
-s.hullInflation   = 1.0;             % m, how far each hull is pushed outward (0 = off)
+s.hullInflation   = 0.8;             % m, how far each hull is pushed outward (0 = off)
 s.inflationPoints = 16;              % points per rounded corner (more = smoother, slower)
 
 % Tracker timers
