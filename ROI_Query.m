@@ -204,7 +204,7 @@ s.hueRange = [0.95 0.05;   0.10 0.18;   0.20 0.45;   0.55 0.70];
 % (field name = Classify class name; a class not listed here gets "")
 s.classColors.A0       = ["red" "green"];
 s.classColors.GateBuoy = ["red" "green"];
-s.classColors.A2       = "yellow";
+s.classColors.A2       = ["red" "yellow" "green"];
 
 % Camera (from the earlier assignment)
 s.hfov      = 120;          % deg, horizontal field of view

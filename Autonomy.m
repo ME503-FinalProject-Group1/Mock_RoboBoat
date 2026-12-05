@@ -67,7 +67,7 @@ if isempty(data)
 
     % ---- Task Manager ----
     data.hasSelected = false;
-    data.missionTasks = ["StartGate", "FollowThePath"]; % Dictates Priority. Case Sensitive! Use double quotes!
+    data.missionTasks = ["ReturnToHome", "StartGate", "FollowThePath", "SpeedGate"]; % Dictates Priority. Case Sensitive! Use double quotes!
     % tasks: ["ReturnToHome", "StartGate", "FollowThePath", "ScanTheCode", "SpeedGate", "DeliveryTask", "Docking"]
     % search is not a task but a defaulting state.
     data.selectedTask = "";
@@ -93,8 +93,8 @@ if isempty(data)
     % more stuff for other tasks if needed here.....
     data.StartGate = [];
     data.FollowThePath = [];
-
-
+    data.ReturnToHome = [];
+    data.SpeedGate = [];
 
     % ---- Navigation (waypointControl) ----
     %   Read-only for tasks: data.nav.status ("idle"/"turn"/"drive"/"avoid"/"align"/"arrived"),
@@ -132,7 +132,7 @@ if isempty(data)
     data.plotHulls    = false;  % figure 7: cluster hulls + track centroids
     data.plotDetour   = false;   % figure 8: boat-frame obstacle view + detour path on figure 2
     data.plotSearch   = true;   % figure 9: search grid, waypoints, lidar view
-    data.plotROI      = false;   % figure 4: camera image with A0 color boxes
+    data.plotROI      = true;   % figure 4: camera image with A0 color boxes
 
     data.maxClusters = 30;      % hull / centroid slots preallocated per frame
     data.maxTracks   = 30;
@@ -318,7 +318,7 @@ else
                     % ['ReturnToHome', 'StartGate', 'FollowThePath', 'ScanTheCode', 'SpeedGate', 'DeliveryTask', 'Docking']
                     % order does not matter here, only the order of the missionTasks array
                     case "ReturnToHome"
-                        % isReady = ReturnToHome.findTask( skdfsekfj );
+                        [isReady, data.ReturnToHome] = ReturnToHome.findTask(state, objects, data.ReturnToHome);
                     case "StartGate"
                         isReady = StartGate.findTask(state, objects);
                     case "FollowThePath"
@@ -326,7 +326,7 @@ else
                     case "ScanTheCode"
                         % isReady = ScanTheCode.findTask( skdfsekfj );
                     case "SpeedGate"
-                        % isReady = SpeedGate.findTask( skdfsekfj );
+                        [isReady, data.SpeedGate] = SpeedGate.findTask(state, objects, data.SpeedGate);
                     case "DeliveryTask"
                         % isReady = DeliveryTask.findTask( skdfsekfj );
                     case "Docking"
@@ -358,7 +358,7 @@ else
         %   ...   'SpeedGate', 'DeliveryTask', 'Docking']
         % order does not matter here, only the order of the missionTasks array
         case "ReturnToHome"
-            % [data.goal, data.ReturnToHome] = ReturnToHome.autonomy( skdfsekfj );
+            [data.goal, isComplete, data.ReturnToHome] = ReturnToHome.autonomy(state, objects, data.nav, data.ReturnToHome);
         case "StartGate"
             [data.goal, isComplete, data.StartGate] = StartGate.autonomy(state, objects, data.StartGate);
         case "FollowThePath"
@@ -366,7 +366,7 @@ else
         case "ScanTheCode"
             % [data.goal, scanthecode, data.ScanTheCode] = ScanTheCode.autonomy( skdfsekfj );
         case "SpeedGate"
-            % [data.goal, data.SpeedGate] = SpeedGate.autonomy( skdfsekfj );
+            [data.goal, isComplete, data.SpeedGate] = SpeedGate.autonomy(state, objects, data.nav, data.SpeedGate);
         case "DeliveryTask"
             % [data.goal, projectileCMD, data.DeliveryTask] = DeliveryTask.autonomy( skdfsekfj );
         case "Docking"
@@ -374,6 +374,10 @@ else
         otherwise
             % if nothing selected, do search
             [data.goal, data.search] = search(state, hulls, data.search);
+    end
+    % Keep the search coverage map current while a mission task drives
+    if data.hasSelected
+        [~, data.search] = search(state, hulls, data.search, "update");
     end
     % go back to finding tasks if the selectedTask returns complete
     if isComplete
@@ -1242,8 +1246,8 @@ end
 
 %%  ROI plot (only used when data.plotROI is true)
 function h = initROIPlot(cameraImage)
-% Figure 4: camera image with a box on every A0 that got a vote this frame.
-% Box color = the buoy's current color: red, green, or yellow (unknown yet).
+% Figure 4: camera image with a box on every colored object in view this frame
+% (A0, GateBuoy, A2). Box color = the object's current color; white = unknown yet.
 if isempty(cameraImage)
     cameraImage = zeros(464, 618, 3, 'uint8');   % placeholder until a frame arrives
 end
@@ -1253,7 +1257,9 @@ h.img = imshow(cameraImage, 'Parent', h.ax);
 hold(h.ax, 'on');
 h.red     = plot(h.ax, nan, nan, 'r-', 'LineWidth', 1.5);
 h.green   = plot(h.ax, nan, nan, 'g-', 'LineWidth', 1.5);
-h.unknown = plot(h.ax, nan, nan, 'y-', 'LineWidth', 1.5);
+h.yellow  = plot(h.ax, nan, nan, 'y-', 'LineWidth', 1.5);
+h.blue    = plot(h.ax, nan, nan, 'b-', 'LineWidth', 1.5);
+h.unknown = plot(h.ax, nan, nan, 'w-', 'LineWidth', 1.5);
 hold(h.ax, 'off');
 end
 
@@ -1266,9 +1272,9 @@ end
 if isempty(roi) || ~isfield(roi, 'boxes')
     return
 end
-names = ["red" "green" "unknown"];
-lines = [h.red h.green h.unknown];
-for c = 1:3
+names = ["red" "green" "yellow" "blue" "unknown"];
+lines = [h.red h.green h.yellow h.blue h.unknown];
+for c = 1:numel(names)
     rects = roi.boxes(roi.boxColor == names(c), :);
     x = nan;
     y = nan;

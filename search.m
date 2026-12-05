@@ -1,7 +1,14 @@
-function [goal, S] = search(state, hulls, S)
+function [goal, S] = search(state, hulls, S, mode)
 %SEARCH  Cover the search area so other tasks can find their objects.
 %
 %   [goal, S] = search(state, hulls, S)
+%   [~,    S] = search(state, hulls, S, "update")
+%
+%   mode    - optional. "drive" (default) = normal search, returns a goal.
+%             "update" = only refresh the seen grid / coverage / done flags
+%             and return goal = []. Call this every frame while a mission
+%             task is driving, so ground covered during the task counts and
+%             the search resumes from the nearest unfinished waypoint.
 %
 %   Inputs
 %     state   - vehicle state (uses state.Pos and state.rot(3) for yaw)
@@ -40,9 +47,15 @@ function [goal, S] = search(state, hulls, S)
 %   Usage in Autonomy.m:
 %     % init block:  data.search = [];
 %     [data.goal, data.search] = search(state, hulls, data.search);
+%     % while a task is selected (every frame):
+%     [~, data.search] = search(state, hulls, data.search, "update");
 %
 %   NOTE: settings are read once on the first call. Restart the sim after
 %   editing them.
+
+if nargin < 4
+    mode = "drive";
+end
 
 % ---- First call: set up memory ----
 if isempty(S)
@@ -63,6 +76,20 @@ S.seen  = S.seen | (inRange & inFov);
 covered    = accumarray(S.owner(S.counted), double(S.seen(S.counted)), [S.nWp 1]);
 S.coverage = (covered ./ S.patchCells)';
 S.done     = S.done | S.coverage >= s.doneFraction;
+
+% Any waypoint the boat drives over counts as done (not only the active one),
+% so waypoints passed while a task was driving are not revisited.
+S.done = S.done | (vecnorm(S.waypoints - boatNE, 2, 2) < s.arriveRadius)';
+
+% ---- Update-only mode (a mission task is driving) ----
+if mode == "update"
+    % Drop the active waypoint: when search takes over again it re-picks
+    % the nearest unfinished waypoint from wherever the task left the boat.
+    S.current = 0;
+    S.status  = "paused (task running)";
+    goal = [];
+    return
+end
 
 % ---- 3. Is the active waypoint finished? ----
 if S.current > 0
