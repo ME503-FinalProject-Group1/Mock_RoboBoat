@@ -116,10 +116,10 @@ classes(1).useTracker = true;
 classes(1).color      = [1 0.5 0];
 
 classes(2).name       = "DOCK";
-classes(2).minArea    = 2.0;
-classes(2).maxArea    = inf;
+classes(2).minArea    = 5.0;
+classes(2).maxArea    = 20.0;
 classes(2).minHeight  = 0;
-classes(2).maxHeight  = inf;
+classes(2).maxHeight  = 2.0;
 classes(2).minRange   = 0;
 classes(2).maxRange   = 25;
 classes(2).useTracker = false;      % dock gets its own section later

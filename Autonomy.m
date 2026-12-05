@@ -67,7 +67,7 @@ if isempty(data)
 
     % ---- Task Manager ----
     data.hasSelected = false;
-    data.missionTasks = ["ReturnToHome", "StartGate", "FollowThePath", "SpeedGate"]; % Dictates Priority. Case Sensitive! Use double quotes!
+    data.missionTasks = ["ReturnToHome", "StartGate", "FollowThePath", "ScanTheCode", "SpeedGate"]; % Dictates Priority. Case Sensitive! Use double quotes!
     % tasks: ["ReturnToHome", "StartGate", "FollowThePath", "ScanTheCode", "SpeedGate", "DeliveryTask", "Docking"]
     % search is not a task but a defaulting state.
     data.selectedTask = "";
@@ -93,8 +93,10 @@ if isempty(data)
     % more stuff for other tasks if needed here.....
     data.StartGate = [];
     data.FollowThePath = [];
+    data.ScanTheCode = [];
     data.ReturnToHome = [];
     data.SpeedGate = [];
+
 
     % ---- Navigation (waypointControl) ----
     %   Read-only for tasks: data.nav.status ("idle"/"turn"/"drive"/"avoid"/"align"/"arrived"),
@@ -108,7 +110,7 @@ if isempty(data)
     data.nav.lastDistErr = [];
     data.nav.dt          = 0.1;     % s, assumed control period for the D terms
     data.nav.yawKP       = 5.0;
-    data.nav.yawKD       = 0.3;
+    data.nav.yawKD       = 0.8;
     data.nav.forwardKP   = 0.2;
     data.nav.forwardKD   = 0.02;
     data.nav.maxForward  = 0.75;    % forward command limit while driving
@@ -131,8 +133,8 @@ if isempty(data)
     data.plotClusters = false;  % figure 6: clustered points, one color per cluster (heavy)
     data.plotHulls    = false;  % figure 7: cluster hulls + track centroids
     data.plotDetour   = false;   % figure 8: boat-frame obstacle view + detour path on figure 2
-    data.plotSearch   = true;   % figure 9: search grid, waypoints, lidar view
-    data.plotROI      = true;   % figure 4: camera image with A0 color boxes
+    data.plotSearch   = false;   % figure 9: search grid, waypoints, lidar view
+    data.plotROI      = false;   % figure 4: camera image with A0 color boxes
 
     data.maxClusters = 30;      % hull / centroid slots preallocated per frame
     data.maxTracks   = 30;
@@ -269,6 +271,11 @@ if isempty(data)
     if data.plotSearch
         data.searchPlot = initSearchPlot(data.search);
     end
+    % Hide the simulator's 3D LiDAR view (drawing it is expensive)
+    simLidarFig = findobj(groot, 'Type', 'figure', 'Number', 4);
+    if ~isempty(simLidarFig)
+        set(simLidarFig, 'Visible', 'off');
+    end
 end
 
 %% ========================================================================
@@ -324,7 +331,7 @@ else
                     case "FollowThePath"
                         [isReady, data.FollowThePath] = FollowThePath.findTask(state, objects, data.FollowThePath);
                     case "ScanTheCode"
-                        % isReady = ScanTheCode.findTask( skdfsekfj );
+                        [isReady, data.ScanTheCode] = ScanTheCode.findTask(state, objects, data.ScanTheCode);
                     case "SpeedGate"
                         [isReady, data.SpeedGate] = SpeedGate.findTask(state, objects, data.SpeedGate);
                     case "DeliveryTask"
@@ -364,7 +371,7 @@ else
         case "FollowThePath"
             [data.goal, isComplete, data.FollowThePath] = FollowThePath.autonomy(state, objects, data.nav, data.FollowThePath);        
         case "ScanTheCode"
-            % [data.goal, scanthecode, data.ScanTheCode] = ScanTheCode.autonomy( skdfsekfj );
+            [data.goal, isComplete, scanthecode, data.ScanTheCode] = ScanTheCode.autonomy(state, objects, data.nav, cameraImage, data.ScanTheCode);
         case "SpeedGate"
             [data.goal, isComplete, data.SpeedGate] = SpeedGate.autonomy(state, objects, data.nav, data.SpeedGate);
         case "DeliveryTask"
@@ -1207,7 +1214,7 @@ end
 
 % ---- Figure 4: camera image with A0 color boxes ----
 if data.plotROI
-    updateROIPlot(data.roiPlot, cameraImage, data.roi);
+    updateROIPlot(data.roiPlot, cameraImage, data.roi, data.ScanTheCode);
 end
 end
 
@@ -1248,6 +1255,8 @@ end
 function h = initROIPlot(cameraImage)
 % Figure 4: camera image with a box on every colored object in view this frame
 % (A0, GateBuoy, A2). Box color = the object's current color; white = unknown yet.
+% Light tower (Scan the Code): ROI searched (cyan dashed) and the detected
+% panel box, drawn in the panel's color.
 if isempty(cameraImage)
     cameraImage = zeros(464, 618, 3, 'uint8');   % placeholder until a frame arrives
 end
@@ -1260,14 +1269,35 @@ h.green   = plot(h.ax, nan, nan, 'g-', 'LineWidth', 1.5);
 h.yellow  = plot(h.ax, nan, nan, 'y-', 'LineWidth', 1.5);
 h.blue    = plot(h.ax, nan, nan, 'b-', 'LineWidth', 1.5);
 h.unknown = plot(h.ax, nan, nan, 'w-', 'LineWidth', 1.5);
+% Light tower (Scan the Code)
+h.towerCrop = plot(h.ax, nan, nan, 'c--', 'LineWidth', 1);
+h.towerBox  = plot(h.ax, nan, nan, 'm-', 'LineWidth', 2);
 hold(h.ax, 'off');
 end
 
 
-function updateROIPlot(h, cameraImage, roi)
+function updateROIPlot(h, cameraImage, roi, stc)
 % Property updates only.
 if ~isempty(cameraImage)
     set(h.img, 'CData', cameraImage);
+
+    % ---- Light tower: ROI searched (cyan) + detected panel box and color (magenta) ----
+    if ~isempty(stc) && isfield(stc, 'roiRect') && ~isempty(stc.roiRect)
+        r = stc.roiRect;                 % projected panel ROI
+        set(h.towerCrop, 'XData', [r(1) r(1)+r(3) r(1)+r(3) r(1) r(1)], ...
+                         'YData', [r(2) r(2) r(2)+r(4) r(2)+r(4) r(2)]);
+    else
+        set(h.towerCrop, 'XData', nan, 'YData', nan);
+    end
+
+    if ~isempty(stc) && isfield(stc, 'towerBox') && ~isempty(stc.towerBox)
+        b = stc.towerBox;
+        set(h.towerBox, 'XData', [b(1) b(1)+b(3) b(1)+b(3) b(1) b(1)], ...
+                        'YData', [b(2) b(2) b(2)+b(4) b(2)+b(4) b(2)], ...
+                        'Color', panelColor(stc.towerColor));
+    else
+        set(h.towerBox, 'XData', nan, 'YData', nan);
+    end
 end
 if isempty(roi) || ~isfield(roi, 'boxes')
     return
@@ -1286,4 +1316,15 @@ for c = 1:numel(names)
     set(lines(c), 'XData', x, 'YData', y);
 end
 h.ax.Title.String = sprintf('ROIs');
+end
+
+function rgb = panelColor(name)
+% Box color for the light panel's color (magenta = box found, color not read)
+switch name
+    case "Red",   rgb = [1 0 0];
+    case "Green", rgb = [0 1 0];
+    case "Blue",  rgb = [0 0 1];
+    case "Black", rgb = [0 0 0];
+    otherwise,    rgb = [1 0 1];
+end
 end

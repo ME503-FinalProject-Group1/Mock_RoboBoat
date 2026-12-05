@@ -11,8 +11,11 @@ classdef ROI_Query
 %     % every frame, right after Classify (ONE call colors every listed class):
 %     [objects, data.roi] = ROI_Query.classifyColors(cameraImage, state, objects, data.roi);
 %     % tasks then just read objects(i).color
-%     % later, for Scan the Code:
-%     [colorName, bbox, data.roi] = ROI_Query.classifyTowerColor(cameraImage, data.roi);
+%   Scan the Code (from ScanTheCode.m):
+%     rect = ROI_Query.worldBox(state, centerEN, bottomH, topH, widthM, cameraImage);
+%     [colorName, bbox, mem] = ROI_Query.classifyTowerColor(cameraImage, mem, rect);
+%   Any object's box (waterline up to its LiDAR height):
+%     rect = ROI_Query.objectBox(state, obj, cameraImage);
 %
 %   Camera (from the earlier assignment): 120 deg horizontal field of view,
 %   square pixels, at [0.27 0 0] m in the boat FRD frame, looking straight
@@ -100,22 +103,83 @@ classdef ROI_Query
             end
         end
 
+        function [colorName, bbox] = towerColorDirect(cameraImage, panelRect)
+            % Light panel color by sampling the MIDDLE of the projected panel
+            % rectangle directly (no edge / blob search). Same color rule as
+            % classifyTowerColor: mean RGB -> "Black" if the brightest channel
+            % is under towerBlackThresh, otherwise the strongest channel.
+            %   panelRect - [x y w h] panel rectangle from worldBox (NOT padded)
+            %   colorName - "Red" / "Green" / "Blue" / "Black", or "" if not in view
+            %   bbox      - the area actually sampled [x y w h] (for the plot), or []
+            colorName = "";
+            bbox      = [];
+            if isempty(cameraImage) || isempty(panelRect)
+                return
+            end
+            s    = defineSettings();
+            imgH = size(cameraImage, 1);
+            imgW = size(cameraImage, 2);
 
-        function [colorName, bbox, memory] = classifyTowerColor(cameraImage, memory)
+            % Middle part of the panel only (keeps the frame and sky out)
+            cxP = panelRect(1) + panelRect(3) / 2;
+            cyP = panelRect(2) + panelRect(4) / 2;
+            w   = panelRect(3) * s.towerSampleShrink;
+            h   = panelRect(4) * s.towerSampleShrink;
+            x1 = max(1,    round(cxP - w / 2));
+            x2 = min(imgW, round(cxP + w / 2));
+            y1 = max(1,    round(cyP - h / 2));
+            y2 = min(imgH, round(cyP + h / 2));
+            if x2 < x1 || y2 < y1
+                return
+            end
+            bbox = [x1 y1 x2 - x1 y2 - y1];
+
+            % Mean color of the sampled pixels
+            pix     = im2double(cameraImage(y1:y2, x1:x2, :));
+            meanRGB = squeeze(mean(mean(pix, 1), 2)).';
+
+            if max(meanRGB) < s.towerBlackThresh
+                colorName = "Black";
+            else
+                [~, colorIdx] = max(meanRGB);
+                names     = ["Red" "Green" "Blue"];
+                colorName = names(colorIdx);
+            end
+        end
+
+        function [colorName, bbox, memory] = classifyTowerColor(cameraImage, memory, roiRect)
             % Light tower panel color, for Scan the Code (moved here from the
-            % earlier assignment; same steps). Fixed ROI -> grayscale -> Sobel
+            % earlier assignment; same steps). ROI -> grayscale -> Sobel
             % edges -> clean up -> fill -> tallest blob = panel -> mean RGB.
+            %   roiRect   - [x y w h] area to search (the panel rectangle projected
+            %               by worldBox). [] = not in view -> no color. Must not
+            %               include the post (the tallest blob wins).
             %   colorName - "Red" / "Green" / "Blue" / "Black", or "" if no panel
             %   bbox      - panel box [x y w h] in the full image, or []
-            %   memory    - keeps memory.smoothedBBox (box smoothed over time)
+            %   memory    - keeps memory.smoothedBBox (box smoothed over time,
+            %               in full-image pixels)
             colorName = "";
             bbox      = [];
             if isempty(cameraImage)
                 return
             end
+            imgH = size(cameraImage, 1);
+            imgW = size(cameraImage, 2);
 
-            % Crop to the area where the light tower panel shows up
-            cameraROI      = [250 100 160 100];
+            % No ROI (tower not in view): nothing to look at
+            if nargin < 3 || isempty(roiRect)
+                return
+            end
+
+            % Keep it on the image (whole pixels), so the offset below is right
+            x1 = max(1,    floor(roiRect(1)));
+            y1 = max(1,    floor(roiRect(2)));
+            x2 = min(imgW, ceil(roiRect(1) + roiRect(3)));
+            y2 = min(imgH, ceil(roiRect(2) + roiRect(4)));
+            if x2 - x1 < 5 || y2 - y1 < 5
+                return                                % too small / off the image
+            end
+            cameraROI      = [x1 y1 x2 - x1 y2 - y1];
             cameraImageROI = imcrop(cameraImage, cameraROI);
 
             % Grayscale, then Sobel edges
@@ -128,7 +192,7 @@ classdef ROI_Query
             sobelImage = imfill(sobelImage, "holes");
             sobelImage = imclearborder(sobelImage);
 
-            stats = regionprops(sobelImage, "BoundingBox", "Area", "Solidity");
+            stats = regionprops(sobelImage, "BoundingBox");
             if isempty(stats)
                 return
             end
@@ -142,21 +206,20 @@ classdef ROI_Query
             [~, idx] = max(aspect);
             box = stats(idx).BoundingBox;
 
+            % Box in full-image coordinates (the ROI can move frame to frame,
+            % so smoothing is done in full-image pixels)
+            box(1:2) = box(1:2) + cameraROI(1:2) - 1;
+
             % Smooth the box over time
-            alpha = 0.8;
+            alpha = 0.6;
             if ~isfield(memory, "smoothedBBox") || isempty(memory.smoothedBBox)
                 memory.smoothedBBox = box;
             else
                 memory.smoothedBBox = alpha * memory.smoothedBBox + (1 - alpha) * box;
             end
-
-            % Box in full-image coordinates
             bbox = memory.smoothedBBox;
-            bbox(1:2) = bbox(1:2) + cameraROI(1:2) - 1;
 
             % Mean color inside the box (original RGB image)
-            imgH = size(cameraImage, 1);
-            imgW = size(cameraImage, 2);
             x1 = max(1, floor(bbox(1)));
             y1 = max(1, floor(bbox(2)));
             x2 = min(imgW, ceil(bbox(1) + bbox(3) - 1));
@@ -168,7 +231,7 @@ classdef ROI_Query
                 meanRGB = squeeze(mean(mean(pix, 1), 2)).';
             end
 
-            blackThresh = 0.20;
+            blackThresh = 0.3;
             if max(meanRGB) < blackThresh
                 colorName = "Black";
             else
@@ -183,7 +246,37 @@ classdef ROI_Query
                 end
             end
         end
+        function rect = worldBox(state, centerEN, bottomH, topH, widthM, cameraImage)
+            % A rectangle standing upright at centerEN [E N], from bottomH to
+            % topH meters above the water, widthM wide, as seen in the camera
+            % image: [x y w h] in pixels, or [] if it isn't in view.
+            % Used for parts of an object whose size is known (e.g. the light
+            % tower panel), so it doesn't depend on LiDAR height or area.
+            rect = [];
+            if isempty(cameraImage) || isempty(centerEN)
+                return
+            end
+            p = projectBox(centerEN, bottomH, topH, widthM, state, ...
+                           size(cameraImage, 2), size(cameraImage, 1), defineSettings());
+            if p.inView
+                rect = p.rect;
+            end
+        end
 
+
+        function rect = objectBox(state, obj, cameraImage)
+            % Where a Classify object shows up in the camera image: [x y w h]
+            % (from the waterline up to its height), or [] if it isn't in view.
+            % obj needs center [E N], area and height (any Classify object).
+            rect = [];
+            if isempty(cameraImage) || isempty(obj)
+                return
+            end
+            p = projectObject(obj, state, size(cameraImage, 2), size(cameraImage, 1), defineSettings());
+            if p.inView
+                rect = p.rect;
+            end
+        end
     end
 end
 
@@ -222,6 +315,10 @@ s.satMin    = 0.35;         % saturation: below this is grey/white/water glare
 s.valMin    = 0.20;         % brightness: below this is too dark to judge
 s.minFrac   = 0.15;         % this fraction of sampled pixels must be the color
 
+% Light tower panel, direct sampling (towerColorDirect)
+s.towerSampleShrink = 0.5;  % sample the middle 60% of the panel rectangle
+s.towerBlackThresh  = 0.35;  % brightest channel below this = "Black" (off)
+
 % Votes -> color
 s.minVotes  = 5;            % votes needed before a color is given
 s.voteShare = 0.7;          % the winning color needs this share of the votes
@@ -231,6 +328,17 @@ end
 
 %% PROJECT - where an object shows up in the camera image
 function p = projectObject(obj, state, imgW, imgH, s)
+% Box from the waterline up to the object's LiDAR height, as wide as its hull
+diameter = 2 * sqrt(obj.area / pi);                       % m, from hull area
+p = projectBox(obj.center, 0, obj.height, diameter, state, imgW, imgH, s);
+end
+
+
+%% PROJECT BOX - an upright rectangle (in meters) into the camera image
+function p = projectBox(centerEN, bottomH, topH, widthM, state, imgW, imgH, s)
+% centerEN        - [E N] where the rectangle stands
+% bottomH, topH   - m above the water of its bottom and top edges
+% widthM          - m wide
 % p.inView - true if in front of the camera, in range, in the field of view,
 %            big enough, and (at least partly) on the image
 % p.dist   - m in front of the camera
@@ -245,9 +353,9 @@ fy = fx;
 cx = imgW / 2;                          % image center
 cy = imgH / 2;
 
-% Object position relative to the camera: forward / right (m)
+% Position relative to the camera: forward / right (m)
 yaw   = state.rot(3);
-rel   = obj.center - [state.Pos(2) state.Pos(1)];      % [E N] from the boat
+rel   = centerEN - [state.Pos(2) state.Pos(1)];         % [E N] from the boat
 fwd   = rel * [sin(yaw); cos(yaw)]  - s.camOffset(1);   % ahead of the camera
 right = rel * [cos(yaw); -sin(yaw)] - s.camOffset(2);   % right of the camera
 p.dist = fwd;
@@ -260,13 +368,12 @@ if abs(right / fwd) > tand(s.hfov / 2)
     return
 end
 
-% Box: object spans from the water (z = 0) up to its height (up = -z)
-diameter = 2 * sqrt(obj.area / pi);                       % m, from hull area
-u      = cx + fx * right / fwd;                           % column of the center
-wPx    = fx * diameter / fwd;                             % box width (px)
-vTop   = cy + fy * (-obj.height - s.camOffset(3)) / fwd;  % row of the top
-vWater = cy + fy * (0           - s.camOffset(3)) / fwd;  % row of the waterline
-p.rect = [u - wPx / 2, vTop, wPx, vWater - vTop];
+% Rows of the top and bottom edges (up = -z), column of the center
+u    = cx + fx * right / fwd;
+wPx  = fx * widthM / fwd;
+vTop = cy + fy * (-topH    - s.camOffset(3)) / fwd;
+vBot = cy + fy * (-bottomH - s.camOffset(3)) / fwd;
+p.rect = [u - wPx / 2, vTop, wPx, vBot - vTop];
 
 % Big enough, and on the image?
 onImage = p.rect(1) + p.rect(3) > 1 && p.rect(1) < imgW && ...
