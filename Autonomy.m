@@ -100,10 +100,14 @@ if isempty(data)
 
     % ---- Navigation (waypointControl) ----
     %   Read-only for tasks: data.nav.status ("idle"/"turn"/"drive"/"avoid"/"align"/"arrived"),
-    %   data.nav.arrived, data.nav.distErr, data.nav.waypoint, data.nav.goalYaw, data.nav.followPath
+    %   data.nav.arrived, data.nav.distErr, data.nav.waypoint, data.nav.target,
+    %   data.nav.goalYaw, data.nav.followPath
     data.nav.status      = "idle";
     data.nav.arrived     = false;
-    data.nav.waypoint    = [];      % [N E] goal currently being driven to
+    data.nav.waypoint    = [];      % [N E] goal requested by the task
+    data.nav.target      = [];      % [N E] point actually driven to (waypoint moved out of objects)
+    data.nav.targetClearance = 1.3; % m, target placed this far outside a raw hull
+                                    %    (keep > Classify hullInflation, so avoidance still works)
     data.nav.goalYaw     = NaN;     % rad, final yaw (NaN = none)
     data.nav.distErr     = inf;     % m, distance to waypoint (inf = no waypoint)
     data.nav.lastYawErr  = [];
@@ -122,7 +126,9 @@ if isempty(data)
     data.nav.realignYaw  = deg2rad(5); % rad, after arriving, re-align if yaw drifts past this
     data.nav.followPath  = zeros(0, 2);      % detour points still to visit [E N]
     data.nav.followHull  = zeros(0, 2);      % inflated hull being avoided [E N]
+    data.nav.dockHull    = zeros(0, 2);      % dock zone circle [E N] (empty until frozen)
     data.nav.detour      = detourSettings(); % detour tuning (see detourSettings)
+    data.avoidHulls      = {};      % hulls avoidance used last frame (detour plot)
 
     % ---- Plot settings ----
     %   One switch per figure. false = that figure is never created or updated
@@ -259,6 +265,10 @@ if isempty(data)
 
         % Waypoint marker on the simulator map
         data.waypointPlot = plot(data.ax2, nan, nan, 'bo');
+        data.targetPlot   = plot(data.ax2, nan, nan, 'bx', 'MarkerSize', 10, 'LineWidth', 1.5);
+
+        % Dock zone circle (shown once the dock center is frozen)
+        data.dockPlot = plot(data.ax2, nan, nan, '--', 'Color', [0.6 0.4 0.2], 'LineWidth', 1.5);
     end
 
     % ---- Figure 8 + detour path on figure 2 (obstacle avoidance debugging) ----
@@ -392,9 +402,22 @@ else
         data.hasSelected = false;
     end
     
+    % Avoidance inputs: dock circle FIRST (so it wins over the dock's own
+    % cluster hulls inside it) + its fake lidar ring as the detour trigger
+    avoidHulls = data.cls.clusterHullsInflated;
+    avoidLidar = LidarFiltered;
+    goalHulls  = hulls;                      % RAW hulls: waypoints are moved out of these
+    if ~isempty(data.cls.dock.center)
+        avoidHulls = [{data.cls.dock.hull}; avoidHulls];
+        avoidLidar = [LidarFiltered data.cls.dock.ring];
+        goalHulls  = [{data.cls.dock.hull}; goalHulls];
+    end
+    data.avoidHulls = avoidHulls;            % for the detour plot (figure 8)
+    data.nav.dockHull = data.cls.dock.hull;  % lets "avoid" tell when it is going around the dock
+
     % waypoint command
     [commands, data.nav] = waypointControl(state, data.nav, data.goal, ...
-        data.cls.clusterHullsInflated, LidarFiltered, data.useAvoidance);
+        avoidHulls, avoidLidar, data.useAvoidance, goalHulls);
     commands.projectiles = projectileCMD;
 end
 
@@ -538,15 +561,20 @@ end
 end
 
 %%  Navigation: drive to a [N E] goal, optionally finish at a yaw. Handles ALL boat navigation.
-function [commands, nav] = waypointControl(state, nav, goal, hulls, LidarFiltered, useAvoidance)
-%[commands, nav] = waypointControl(state, nav, goal, hulls, LidarFiltered, useAvoidance)
+function [commands, nav] = waypointControl(state, nav, goal, hulls, LidarFiltered, useAvoidance, goalHulls)
+%[commands, nav] = waypointControl(state, nav, goal, hulls, LidarFiltered, useAvoidance, goalHulls)
 %   goal          - [N E yaw] (m, m, rad NED: 0 = North, positive = clockwise),
 %                   [N E] or [N E NaN] for "no final yaw" (ends facing the
 %                   direction it traveled), or [] for "no goal" (thrusters off).
 %   hulls         - cell array of closed, INFLATED [E N] hulls to go around
-%                   (data.cls.clusterHullsInflated)
-%   LidarFiltered - 3 x n current-frame lidar points [N; E; D] (zone check)
+%                   (data.cls.clusterHullsInflated, + dock circle first)
+%   LidarFiltered - 3 x n current-frame lidar points [N; E; D] (zone check),
+%                   + the dock's fake lidar ring
 %   useAvoidance  - true: detour around hulls (planDetour); false: drive straight
+%   goalHulls     - cell array of closed RAW [E N] hulls (+ dock circle). A goal
+%                   inside one is moved to that hull's closest edge, plus
+%                   nav.targetClearance, and driven to as nav.target.
+%                   nav.waypoint stays the requested goal.
 %   nav  - navigation memory/settings (data.nav). Tasks may read:
 %            nav.status   "idle"    no goal
 %                         "turn"    turning in place toward the goal
@@ -555,7 +583,10 @@ function [commands, nav] = waypointControl(state, nav, goal, hulls, LidarFiltere
 %                         "align"   at the goal, turning to the final yaw
 %                         "arrived" at the goal (and yaw, if given); thrusters off
 %            nav.arrived    true while status is "arrived"
-%            nav.distErr    m to the current waypoint (inf when idle)
+%            nav.distErr    m to the current target (inf when idle)
+%            nav.waypoint   [N E] requested goal
+%            nav.target     [N E] point actually driven to (= waypoint unless
+%                           the waypoint is inside an object)
 %            nav.followPath detour points still to visit [E N] (empty = none)
 %
 %   The goal can be changed on any call. A position move bigger than
@@ -570,6 +601,7 @@ if isempty(goal)
     nav.status      = "idle";
     nav.arrived     = false;
     nav.waypoint    = [];
+    nav.target      = [];
     nav.goalYaw     = NaN;
     nav.distErr     = inf;
     nav.lastYawErr  = [];
@@ -599,9 +631,13 @@ else
     nav.waypoint = goalNE;   % small nudge: same goal
 end
 
+% ---- Target: the waypoint, moved out of any object it is inside ----
+%   Redone every frame: hulls grow as more of an object comes into view
+nav.target = placeTarget(nav.waypoint, goalHulls, nav.targetClearance);
+
 % ---- Errors (shared by every state) ----
-dN = nav.waypoint(1) - state.Pos(1);
-dE = nav.waypoint(2) - state.Pos(2);
+dN = nav.target(1) - state.Pos(1);
+dE = nav.target(2) - state.Pos(2);
 distErr    = hypot(dN, dE);
 bearingErr = wrapToPi(state.rot(3) - atan2(dE, dN));   % >0: goal is to port, turn CCW
 finalErr   = NaN;
@@ -614,7 +650,7 @@ if isempty(nav.lastDistErr), nav.lastDistErr = distErr; end
 % ---- Obstacle avoidance: plan / update the detour while traveling ----
 if useAvoidance
     if any(nav.status == ["turn" "drive" "avoid"])
-        goalEN = [nav.waypoint(2) nav.waypoint(1)];
+        goalEN = [nav.target(2) nav.target(1)];
         nav = planDetour(nav, state, goalEN, hulls, LidarFiltered);
         if ~isempty(nav.followPath) && nav.status ~= "avoid"
             nav.status     = "avoid";
@@ -677,8 +713,13 @@ switch nav.status
                 atan2(target(1) - state.Pos(2), target(2) - state.Pos(1)));
 
             [hc, nav] = headingPD(nav, detourErr, d.yawKP, d.yawKD);
-            throttle  = d.followThrottle * max(0, cos(detourErr));
-
+            
+            % Throttle cap: separate one for the dock circle (big, smooth outline)
+            throttleMax = d.followThrottle;
+            if ~isempty(nav.dockHull) && isequal(nav.followHull, nav.dockHull)
+                throttleMax = d.dockFollowThrottle;
+            end
+            throttle = throttleMax * max(0, cos(detourErr));
             port      = max(min(-hc + throttle, 1), -1);
             starboard = max(min( hc + throttle, 1), -1);
             commands.actuators = [port starboard];
@@ -715,6 +756,50 @@ end
 nav.lastDistErr = distErr;
 nav.arrived     = nav.status == "arrived";
 
+end
+
+
+function target = placeTarget(waypoint, hulls, clearance)
+% [N E] waypoint -> [N E] target. If the waypoint is inside a hull, move it
+% to the closest point on that hull's edge, then out along the edge's outward
+% normal by clearance. Repeated (max 3 passes) in case that lands inside
+% another hull. Not inside anything = target is the waypoint.
+P = [waypoint(2) waypoint(1)];                    % [E N]
+
+for pass = 1:3
+    moved = false;
+    for k = 1:numel(hulls)
+        H = hulls{k};
+        if size(H, 1) < 4 || ~inpolygon(P(1), P(2), H(:, 1), H(:, 2))
+            continue
+        end
+        if any(H(1, :) ~= H(end, :))
+            H(end + 1, :) = H(1, :);              % make sure it is closed
+        end
+
+        % Closest point on each edge A -> B
+        A  = H(1:end-1, :);
+        AB = H(2:end, :) - A;
+        t  = sum((P - A) .* AB, 2) ./ max(sum(AB .^ 2, 2), eps);
+        t  = min(max(t, 0), 1);
+        Q  = A + t .* AB;
+        [~, i] = min(sum((P - Q) .^ 2, 2));
+
+        % Outward normal of that edge (pointing away from the hull's middle)
+        n = [AB(i, 2) -AB(i, 1)] / max(norm(AB(i, :)), eps);
+        if (Q(i, :) - mean(A, 1)) * n' < 0
+            n = -n;
+        end
+
+        P = Q(i, :) + clearance * n;
+        moved = true;
+    end
+    if ~moved
+        break
+    end
+end
+
+target = [P(2) P(1)];                             % back to [N E]
 end
 
 
@@ -757,6 +842,7 @@ d.zoneHalfWidth = 1.0;    % m to each side
 % Following the detour
 d.followReach    = 0.7;   % m, a detour point counts as reached within this
 d.followThrottle = 0.2;   % max throttle while going around a hull
+d.dockFollowThrottle = 0.8;  % max throttle while going around the dock zone circle
 
 % Local heading gains for "avoid" ([] = use data.nav.yawKP / yawKD).
 %   Old tuned controller: turn = kp_h * err / pi with kp_h = 7, no D term.
@@ -964,7 +1050,7 @@ inZone = xy(:, 1) < d.zoneFront & xy(:, 1) > -d.zoneBack & abs(xy(:, 2)) < d.zon
 set(h.clear, 'XData', xy(~inZone, 2), 'YData', xy(~inZone, 1));
 set(h.hit,   'XData', xy( inZone, 2), 'YData', xy( inZone, 1));
 
-% ---- All inflated hulls (grey), stacked with NaN between them ----
+% ---- All inflated hulls + dock circle (grey), stacked with NaN between them ----
 allXY = nan(1, 2);
 for k = 1:numel(hulls)
     hk = hulls{k};
@@ -991,8 +1077,8 @@ end
 % ---- Green line: direction to the point being steered to ----
 if ~isempty(nav.followPath)
     target = nav.followPath(1, :);
-elseif ~isempty(nav.waypoint)
-    target = [nav.waypoint(2) nav.waypoint(1)];
+elseif ~isempty(nav.target)
+    target = [nav.target(2) nav.target(1)];
 else
     target = [];
 end
@@ -1200,11 +1286,25 @@ if data.plotMap
     else
         set(data.waypointPlot, 'XData', data.nav.waypoint(2), 'YData', data.nav.waypoint(1));
     end
+
+    % ---- Figure 2: target marker (x = where the boat actually drives) ----
+    if isempty(data.nav.target)
+        set(data.targetPlot, 'XData', nan, 'YData', nan);
+    else
+        set(data.targetPlot, 'XData', data.nav.target(2), 'YData', data.nav.target(1));
+    end
+
+    % ---- Figure 2: dock zone ----
+    if ~isempty(data.cls.dock.center)
+        a = linspace(0, 2*pi, 49);
+        set(data.dockPlot, 'XData', data.cls.dock.center(1) + data.cls.dock.radius * cos(a), ...
+            'YData', data.cls.dock.center(2) + data.cls.dock.radius * sin(a));
+    end
 end
 
 % ---- Figure 8 + detour path on figure 2 (obstacle avoidance) ----
 if data.plotDetour
-    updateDetourPlots(data.detourPlot, data.nav, state, LidarFiltered, cls.clusterHullsInflated);
+    updateDetourPlots(data.detourPlot, data.nav, state, LidarFiltered, data.avoidHulls);
 end
 
 % ---- Figure 9: search grid ----

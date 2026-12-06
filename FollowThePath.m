@@ -93,6 +93,10 @@ classdef FollowThePath
             if heldFor >= s.entranceHoldTime
                 isReady        = true;
                 F.gate         = entrance;
+                % Drive-to point: moved back out of the channel, once, so the
+                % boat aligns with room around it instead of between the buoys
+                fwd            = [sin(entrance.yaw) cos(entrance.yaw)];
+                F.gate.goal    = entrance.mid - fwd * s.entranceBackoff;
                 F.state        = "navigate";
                 F.lastGateTime = NaN;
             end
@@ -111,11 +115,16 @@ classdef FollowThePath
             boatEN = [state.Pos(2) state.Pos(1)];   % [E N]
             yaw    = state.rot(3);
 
-            % ---- Timeout: too long since the last gate -> done. Checked every
-            %      frame, since a timeout is exactly the case where no arrival
-            %      happens. Off (NaN) while driving to the entrance.
+            % ---- Timeout: too long since the last gate -> exit the channel.
+            %      Checked every frame, since a timeout is exactly the case where
+            %      no arrival happens. Off (NaN) while driving to the entrance
+            %      and during the exit leg.
             if ~isnan(F.lastGateTime) && state.time - F.lastGateTime > s.gateTimeout
-                isComplete = true;
+                if isempty(F.lastGateMid)
+                    isComplete = true;      % never reached a gate: nothing to exit from
+                else
+                    F = startExit(F, s);
+                end
             end
 
             % ---- State machine ----
@@ -145,23 +154,21 @@ classdef FollowThePath
                     gate = findGate(nearEN, nearId, nearColor, refYaw, refEN, s);
 
                     if isempty(gate)
-                        % No new gate yet: hold the last gate's waypoint, so
-                        % navigation keeps the boat there (re-approaches if
-                        % pushed past holdRadius, re-aligns past realignYaw)
-                        if isempty(F.lastGateMid)
+                        % No new gate yet: hold the last waypoint
+                        if isempty(F.lastGoal)
                             goal = [];
                         else
-                            goal = [F.lastGateMid(2) F.lastGateMid(1) F.lastGateYaw];
+                            goal = [F.lastGoal(2) F.lastGoal(1) F.lastGateYaw];
                         end
                     else
                         F.gate  = gate;
                         F.state = "navigate";
-                        goal = [F.gate.mid(2) F.gate.mid(1) F.gate.yaw];
+                        goal = [F.gate.goal(2) F.gate.goal(1) F.gate.yaw];
                     end
 
                 case "navigate"
                     % Drive to the gate midpoint, facing through the gate
-                    goal = [F.gate.mid(2) F.gate.mid(1) F.gate.yaw];
+                    goal = [F.gate.goal(2) F.gate.goal(1) F.gate.yaw];
 
                     % Reached it: navigation says "arrived" (within CEP99 and turned to
                     % the gate yaw). nav is from LAST frame (this task runs before
@@ -169,20 +176,32 @@ classdef FollowThePath
                     % goal, not one left over from the previous gate.
                     % Then its buoys are used up -> look for the next gate.
                     forThisGate = ~isempty(nav.waypoint) && ...
-                                  norm(nav.waypoint - [F.gate.mid(2) F.gate.mid(1)]) < 0.01;
+                                  norm(nav.waypoint - [F.gate.goal(2) F.gate.goal(1)]) < 0.01;
                     if nav.arrived && forThisGate
                         F.usedIds     = [F.usedIds F.gate.ids];
                         F.lastGateYaw = F.gate.yaw;     % next gate is judged against these
                         F.lastGateMid = F.gate.mid;
+                        F.lastGoal    = F.gate.goal;
                         F.gatesPassed = F.gatesPassed + 1;
                         F.lastGateTime = state.time;    % restart the timeout
                         F.gate        = [];
                         F.state       = "findGate";
 
-                        % Enough gates -> done
+                        % Enough gates -> exit the channel
                         if F.gatesPassed >= s.maxGates
-                            isComplete = true;
+                            F = startExit(F, s);
                         end
+                    end
+
+                case "exit"
+                    % Straight out past the last gate. No final yaw: ends facing
+                    % the way it traveled (no time spent aligning)
+                    goal = [F.exitGoal(2) F.exitGoal(1) NaN];
+
+                    forExit = ~isempty(nav.waypoint) && ...
+                        norm(nav.waypoint - [F.exitGoal(2) F.exitGoal(1)]) < 0.01;
+                    if nav.arrived && forExit
+                        isComplete = true;
                     end
             end
         end
@@ -197,8 +216,7 @@ end
 
 %% SETTINGS - every tuning number lives here
 function s = defineSettings()
-
-% Gate finding (from the original code)
+s.entranceBackoff  = 1.5; % m
 s.buoyClass  = "A0";
 s.nearRadius = 5.5;       % m, only buoys this close to the boat are considered.
                           %    Must reach the NEXT pair from where the last midpoint
@@ -211,7 +229,6 @@ s.useColors  = true;      % true: a gate must be RED on the left, GREEN on the r
                           %    (colors from ROI_Query). false: colors ignored
 s.minGateWidth = 1.5;     % m, buoys closer together than this are not a gate
 s.maxGateWidth = 4.0;     % m, buoys farther apart than this are not a gate
-                          %    (gates are 6-10 ft = 1.83-3.05 m, plus margin)
 
 % Arrival at a gate is decided by navigation (data.nav: CEP99, yawStd), not here.
 
@@ -220,7 +237,8 @@ s.entranceRadius   = 12;  % m, both entrance buoys must be this close to the boa
 s.entranceDepth    = 7;   % m, depth of the rectangle behind / ahead of the gate
                           %    (about one gate spacing plus margin)
 s.entranceMargin   = 1.0; % m, rectangle half-width = gate width / 2 + this
-s.entranceHoldTime = 2.0; % s, the same entrance must be found this long -> ready
+s.entranceHoldTime = 1.0; % s, the same entrance must be found this long -> ready
+s.exitDist    = 5.0;      % m, after the last gate: drive this far straight ahead
 
 % Task complete when EITHER happens
 s.maxGates    = 15;       % gates reached -> complete
@@ -242,8 +260,18 @@ F.lastGateMid = [];            % [E N], midpoint of the last gate reached ([] = 
 F.lastGateTime = NaN;          % s, when the last gate was reached (NaN = timeout off)
 F.entranceIds   = [];          % findTask: ids of the entrance being timed
 F.entranceSince = NaN;         % findTask: when that entrance was first found
+F.lastGoal     = [];          % [E N], last drive-to point reached ([] = none yet)
+F.exitGoal    = [];            % [E N] exit point (set when the channel is done)
 end
 
+%% EXIT - point exitDist past the last gate, along the last gate's yaw
+function F = startExit(F, s)
+fwd            = [sin(F.lastGateYaw) cos(F.lastGateYaw)];   % [E N]
+F.exitGoal     = F.lastGateMid + fwd * s.exitDist;
+F.lastGateTime = NaN;          % timeout off: the exit leg is the last step
+F.gate         = [];
+F.state        = "exit";
+end
 
 %% BUOYS - every confirmed object of the gate class, with its color
 function [buoyEN, buoyId, buoyColor] = allBuoys(objects, s)
@@ -413,6 +441,7 @@ gate.right = nearEN(b(2), :);                % green buoy (when useColors is on)
 gate.mid   = 0.5 * (gate.left + gate.right);
 gate.width = b(3);
 gate.yaw   = b(5);                          % rad, NED (0 = North, + = CW)
+gate.goal  = gate.mid;                      % point to drive to (the entrance's is moved back)
 end
 
 

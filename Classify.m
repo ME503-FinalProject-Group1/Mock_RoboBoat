@@ -45,13 +45,25 @@ if isempty(cls)
                         'height', {}, 'hull', {}, 'firstSeen', {}, ...
                         'lastSeen', {}, 'confirmed', {});
     cls.nextTrackId = 1;
+
+    % Dock zone memory: area-weighted sum of DOCK centers until frozen
+    cls.dock.sumEN     = [0 0];
+    cls.dock.sumW      = 0;
+    cls.dock.firstSeen = NaN;
+    cls.dock.center    = [];      % [E N], empty until frozen
+    cls.dock.radius    = cls.settings.dockRadius
+    cls.dock.hull = zeros(0, 2);  % closed [E N] circle (obstacle avoidance)
+    cls.dock.ring = zeros(3, 0);  % fake lidar points [N; E; D] just inside it (detour trigger)
 end
 
 % ---- The pipeline ----
 cls        = updatePointMap(cls, LidarFiltered, state);   % filtered NED points -> rolling map
 cls        = findClusters(cls);                       % DBSCAN + hulls + area/height
 detections = makeDetections(cls, state);              % label each cluster
+cls        = updateDock(cls, detections, state);      % average + freeze the dock center
+detections = detections(~inDockZone(cls, [detections.center]));   % ignore blobs on the dock
 cls        = updateTracks(cls, detections, state);    % persistence + timers
+cls.tracks = cls.tracks(~inDockZone(cls, [cls.tracks.center]));   % drop tracks made before the freeze
 cls.detections = detections;
 
 % ---- Output: confirmed tracks only ----
@@ -85,6 +97,11 @@ s.confirmTime   = 2.5;               % s, must be longer than mapMemory
 s.forgetTime    = 1.5;               % s, unconfirmed track unseen this long = noise
 s.dropTime      = 300;                % s, confirmed track unseen this long = removed
 
+% Dock zone (one dock assumed)
+s.dockLatchTime = 2.0;               % s, DOCK sightings averaged before the center is frozen
+s.dockRadius    = 6.0;               % m, zone radius around the frozen center
+s.dockShift     = 3.0;               % m, each DOCK center is pushed this far AWAY from the boat
+s.dockPointSpacing = 0.5;            % m between points on the zone outline / trigger ring
 end
 
 
@@ -116,7 +133,7 @@ classes(1).useTracker = true;
 classes(1).color      = [1 0.5 0];
 
 classes(2).name       = "DOCK";
-classes(2).minArea    = 5.0;
+classes(2).minArea    = 7.0;
 classes(2).maxArea    = 20.0;
 classes(2).minHeight  = 0;
 classes(2).maxHeight  = 2.0;
@@ -466,4 +483,70 @@ end
 
 cls.tracks = tracks;
 
+end
+
+%% ========================================================================
+%  STEP 5: dock zone - freeze the dock center, ignore everything inside it
+%  ========================================================================
+function cls = updateDock(cls, detections, state)
+% Averages the centers of in-range DOCK detections (weighted by area, so big
+% pieces count more) for dockLatchTime, then freezes the center for good.
+s = cls.settings;
+if ~isempty(cls.dock.center)
+    return                                % already frozen
+end
+if isempty(detections)
+    return                                % no clusters this frame
+end
+isDock = [detections.className] == "DOCK" & [detections.inRange];
+if ~any(isDock)
+    return
+end
+
+w = [detections(isDock).area];                        % 1 x k areas
+C = reshape([detections(isDock).center], 2, [])';     % k x 2 [E N]
+
+% Push each center away from the boat, along its own line of sight
+boatEN = [state.Pos(2) state.Pos(1)];
+away   = C - boatEN;
+away   = away ./ max(vecnorm(away, 2, 2), eps);       % unit vectors, k x 2
+C      = C + s.dockShift * away;
+cls.dock.sumEN = cls.dock.sumEN + w * C;
+cls.dock.sumW  = cls.dock.sumW  + sum(w);
+
+if isnan(cls.dock.firstSeen)
+    cls.dock.firstSeen = state.time;
+end
+
+if state.time - cls.dock.firstSeen >= s.dockLatchTime
+    cls.dock.center = cls.dock.sumEN / cls.dock.sumW;
+    cls.dock = makeDockZone(cls.dock, s);
+    fprintf('Dock zone frozen at E %.1f, N %.1f (r = %.1f m)\n', ...
+        cls.dock.center(1), cls.dock.center(2), cls.dock.radius);
+end
+end
+
+
+function tf = inDockZone(cls, centers)
+% centers = [E1 N1 E2 N2 ...] (as [x.center] gives). Returns 1 x n logical,
+% true where a center is inside the frozen dock zone (all false before freezing).
+C  = reshape(centers, 2, []);
+tf = false(1, size(C, 2));
+if ~isempty(cls.dock.center)
+    tf = hypot(C(1, :) - cls.dock.center(1), ...
+        C(2, :) - cls.dock.center(2)) < cls.dock.radius;
+end
+end
+
+function dock = makeDockZone(dock, s)
+% Circle outline for avoidance + a ring of fake lidar points 0.3 m inside it,
+% so the detour triggers when the boat nears the circle (not the dock face).
+n = max(16, ceil(2 * pi * dock.radius / s.dockPointSpacing));
+a = (0:n-1)' * (2 * pi / n);                          % n angles, CCW
+
+dock.hull = dock.center + dock.radius * [cos(a) sin(a)];
+dock.hull(end + 1, :) = dock.hull(1, :);              % closed
+
+ringEN    = dock.center + (dock.radius - 0.3) * [cos(a) sin(a)];
+dock.ring = [ringEN(:, 2)'; ringEN(:, 1)'; zeros(1, n)];   % [N; E; D]
 end

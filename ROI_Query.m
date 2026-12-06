@@ -307,7 +307,7 @@ s.camOffset = [0.27 0 -0.4];   % m, camera position in the boat FRD frame [x y z
 s.useBlocking = false;      % true: skip an object hidden behind a nearer one (isBlocked)
 s.minRange = 1.0;           % m, closer than this: too close / partly out of frame
 s.maxRange = 15;            % m, farther than this: too few pixels
-s.minBoxPx = 4;             % px, boxes narrower than this are skipped
+s.minBoxPx = 2;             % px, boxes narrower than this are skipped
 
 % Color inside the box
 s.sampleShrink = 0.6;       % use the middle 60% of the box (edges are water/sky)
@@ -320,8 +320,8 @@ s.towerSampleShrink = 0.5;  % sample the middle 60% of the panel rectangle
 s.towerBlackThresh  = 0.35;  % brightest channel below this = "Black" (off)
 
 % Votes -> color
-s.minVotes  = 5;            % votes needed before a color is given
-s.voteShare = 0.7;          % the winning color needs this share of the votes
+s.minVotes  = 3;            % votes needed before a color is given
+s.voteShare = 0.6;          % the winning color needs this share of the votes
 
 end
 
