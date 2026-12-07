@@ -397,7 +397,7 @@ else
         [~, data.search] = search(state, hulls, data.search, "update");
     end
     % go back to finding tasks if the selectedTask returns complete
-    if isComplete
+    if isComplete || (state.time > 240.0 && data.selectedTask ~= "ReturnToHome")
         data.selectedTask = "";
         data.hasSelected = false;
     end
